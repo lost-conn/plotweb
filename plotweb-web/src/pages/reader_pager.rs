@@ -8,7 +8,7 @@
 //! tall column.
 //!
 //! Desktop therefore pages that single column **vertically**. Once rinch has
-//! laid the chapter out, [`flow_blocks`] reads where every block landed
+//! laid the chapter out, [`pages`] reads where every block landed
 //! (`NodeHandle::get_layout_bounds`), [`page_ranges`] cuts the column into
 //! page-tall slices — only ever between lines or between blocks, never through
 //! a line — and [`show_page`] clips `#reader-content` to one slice and scrolls
@@ -18,12 +18,6 @@ use rinch::prelude::NodeHandle;
 
 use crate::pages::reader_place::Span;
 
-/// The reader's body text size and line height (`.reader-content` in
-/// `READER_CSS`). Only a first guess at a paragraph's line pitch: [`line_pitch`]
-/// snaps it to the paragraph's measured height.
-const BODY_FONT_PX: f64 = 17.0;
-const BODY_LINE_HEIGHT: f64 = 1.85;
-
 /// Slack for layout rounding when comparing positions (px).
 const EPS: f64 = 0.5;
 
@@ -32,9 +26,36 @@ const EPS: f64 = 0.5;
 pub struct FlowBlock {
     pub top: f64,
     pub bottom: f64,
-    /// Line pitch for a block of text, which may be cut between lines;
-    /// `None` for one that moves as a whole (a heading, an image, a rule).
-    pub line: Option<f64>,
+    /// A block of text, which may be cut between lines; not one that moves as a whole (a
+    /// heading, an image, a rule).
+    pub lines: bool,
+}
+
+/// How tall the text of a page can be: `frame` is the height of `.reader-page-frame` with
+/// its padding (`client_height`), `above` where the text starts in it. The frame keeps as
+/// much clear below the text, and what is drawn there is drawn all the same: a page as tall
+/// as the frame ended in its padding, or past its edge, through a line.
+pub fn page_height(frame: f64, above: f64) -> f64 {
+    (frame - 2.0 * above.max(0.0)).max(0.0)
+}
+
+/// Where the last whole line of a block that ends at or above `limit` ends, or `0.0` when
+/// not even the first does. `line` is the top and bottom of the line that holds a byte of the
+/// block's `len`; lines need not be of one height (inline code, a larger preset).
+pub fn last_line_end(len: usize, limit: f64, line: impl Fn(usize) -> Option<(f64, f64)>) -> f64 {
+    let ends = |byte: usize| line(byte).map(|(_, bottom)| bottom).filter(|bottom| *bottom <= limit + EPS);
+    let (mut fits, mut over, mut end) = (0, len, 0.0);
+    while fits < over {
+        let mid = fits + (over - fits) / 2;
+        match ends(mid) {
+            Some(bottom) => {
+                end = bottom;
+                fits = mid + 1;
+            }
+            None => over = mid,
+        }
+    }
+    end
 }
 
 /// The visible slice `[start, end)` of the column for each page, in order.
@@ -43,13 +64,16 @@ pub struct FlowBlock {
 /// the gap between two blocks starts the next page at the next block, so a
 /// page never opens on a paragraph's bottom margin (CSS fragmentation drops it
 /// the same way at a column break). Always at least one page.
-pub fn page_ranges(blocks: &[FlowBlock], page_h: f64) -> Vec<(f64, f64)> {
+///
+/// `cut(i, y)`: how far down `blocks[i]`, a block of text, its last whole line ends that is
+/// no lower than `y`, both from the block's top ([`last_line_end`]).
+pub fn page_ranges(blocks: &[FlowBlock], page_h: f64, cut: impl Fn(usize, f64) -> f64) -> Vec<(f64, f64)> {
     let end = blocks.iter().fold(0.0_f64, |m, b| m.max(b.bottom));
     if page_h <= 1.0 || end <= page_h + EPS {
         return vec![(0.0, end.max(0.0))];
     }
-    let mut blocks = blocks.to_vec();
-    blocks.sort_by(|a, b| a.top.total_cmp(&b.top));
+    let mut order: Vec<usize> = (0..blocks.len()).collect();
+    order.sort_by(|a, b| blocks[*a].top.total_cmp(&blocks[*b].top));
 
     let mut pages = Vec::new();
     let mut start = 0.0_f64;
@@ -60,9 +84,9 @@ pub fn page_ranges(blocks: &[FlowBlock], page_h: f64) -> Vec<(f64, f64)> {
             break;
         }
         let limit = start + page_h;
-        let crossing = blocks
+        let crossing = order
             .iter()
-            .find(|b| b.top < limit - EPS && b.bottom > limit + EPS);
+            .find(|i| blocks[**i].top < limit - EPS && blocks[**i].bottom > limit + EPS);
         let (page_end, next_start) = match crossing {
             // The limit falls between blocks: cut there, and start the next
             // page at the next block's top.
@@ -74,16 +98,10 @@ pub fn page_ranges(blocks: &[FlowBlock], page_h: f64) -> Vec<(f64, f64)> {
                     .fold(f64::INFINITY, f64::min);
                 (limit, if next.is_finite() { next.max(limit) } else { end })
             }
-            Some(b) => {
-                let cut = match b.line {
-                    // After the last whole line that fits.
-                    Some(lh) if lh > 0.0 => {
-                        let n = ((limit - b.top) / lh + 1e-6).floor().max(0.0);
-                        b.top + n * lh
-                    }
-                    // Before the block, so it moves whole to the next page.
-                    _ => b.top,
-                };
+            Some(&i) => {
+                let b = &blocks[i];
+                // After the last whole line that fits; before a block that moves whole.
+                let cut = if b.lines { b.top + cut(i, limit - b.top) } else { b.top };
                 // Nothing fit — a line or an image taller than the remaining
                 // page at its very top. Cut through it rather than loop.
                 let cut = if cut <= start + EPS { limit } else { cut };
@@ -98,17 +116,6 @@ pub fn page_ranges(blocks: &[FlowBlock], page_h: f64) -> Vec<(f64, f64)> {
     }
     pages.push((start, end));
     pages
-}
-
-/// Snap a guessed line pitch to a text block's measured height: a block of
-/// text is a whole number of lines tall, so `height / round(height / guess)`
-/// is its real pitch whenever the guess is within half a line per line.
-pub fn line_pitch(height: f64, guess: f64) -> f64 {
-    if height <= 0.0 || guess <= 0.0 {
-        return guess;
-    }
-    let lines = (height / guess).round().max(1.0);
-    height / lines
 }
 
 /// Inline elements, which flow inside their block's lines rather than
@@ -131,34 +138,26 @@ fn is_atomic(tag: &str) -> bool {
     )
 }
 
-/// Every leaf block under `el`, in `el`'s coordinates: walks into containers
-/// (a blockquote, a list) and stops at a block holding only inline content.
-pub fn flow_blocks(el: &NodeHandle) -> Vec<FlowBlock> {
-    let mut out = Vec::new();
-    collect(el, 0.0, 0, &mut out);
-    if out.is_empty() {
-        // Bare text straight in the column: one block of body lines.
-        let h = el.scroll_height();
-        if h > 0.0 {
-            out.push(FlowBlock {
-                top: 0.0,
-                bottom: h,
-                line: Some(line_pitch(h, BODY_FONT_PX * BODY_LINE_HEIGHT)),
-            });
-        }
-    }
-    out
-}
-
-fn collect(parent: &NodeHandle, origin_y: f64, depth: usize, out: &mut Vec<FlowBlock>) {
-    leaves(parent, origin_y, depth, &mut |block, tag, top, h| {
+/// Cut the laid-out column `el` into pages `page_h` tall ([`page_ranges`]).
+pub fn pages(el: &NodeHandle, page_h: f64) -> Vec<(f64, f64)> {
+    let mut els = Vec::new();
+    let mut blocks = Vec::new();
+    leaves(el, 0.0, 0, &mut |block, tag, top, h| {
         let atomic = is_atomic(tag) || block.query_selector("img").is_some();
-        out.push(FlowBlock {
-            top,
-            bottom: top + h,
-            line: (!atomic).then(|| line_pitch(h, BODY_FONT_PX * BODY_LINE_HEIGHT)),
-        });
+        blocks.push(FlowBlock { top, bottom: top + h, lines: !atomic });
+        els.push(block.clone());
     });
+    if blocks.is_empty() {
+        // Bare text straight in the column.
+        blocks.push(FlowBlock { top: 0.0, bottom: el.scroll_height(), lines: true });
+        els.push(el.clone());
+    }
+    page_ranges(&blocks, page_h, |i, limit| {
+        let len = els[i].text_content().map_or(0, |text| text.len());
+        last_line_end(len, limit, |byte| {
+            els[i].query_glyph_bounds(byte).map(|line| (line.y as f64, (line.y + line.height) as f64))
+        })
+    })
 }
 
 /// Every leaf block under `parent` with its tag, top and height.
@@ -284,7 +283,45 @@ mod tests {
     use super::*;
 
     fn text(top: f64, lines: usize, lh: f64) -> FlowBlock {
-        FlowBlock { top, bottom: top + lines as f64 * lh, line: Some(lh) }
+        FlowBlock { top, bottom: top + lines as f64 * lh, lines: true }
+    }
+
+    /// [`super::page_ranges`] of text in lines all `lh` tall, ten bytes each.
+    fn page_ranges(blocks: &[FlowBlock], page_h: f64, lh: f64) -> Vec<(f64, f64)> {
+        super::page_ranges(blocks, page_h, |i, limit| {
+            let lines = ((blocks[i].bottom - blocks[i].top) / lh).round() as usize;
+            last_line_end(lines * 10, limit, |byte| {
+                let line = (byte / 10) as f64;
+                Some((line * lh, (line + 1.0) * lh))
+            })
+        })
+    }
+
+    #[test]
+    fn a_page_is_what_the_frame_leaves_between_its_padding() {
+        assert_eq!(page_height(677.0, 48.0), 581.0);
+        assert_eq!(page_height(677.0, 0.0), 677.0);
+        // A window with no room for any text, and a frame not laid out yet.
+        assert_eq!(page_height(80.0, 48.0), 0.0);
+        assert_eq!(page_height(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn lines_of_any_height_are_never_cut_through() {
+        // Four lines, the third with something large in it.
+        let ends = [30.0, 60.0, 120.0, 150.0];
+        let line = |byte: usize| {
+            let i = (byte / 7).min(3);
+            Some((if i == 0 { 0.0 } else { ends[i - 1] }, ends[i]))
+        };
+        for (limit, end) in [(20.0, 0.0), (30.0, 30.0), (59.0, 30.0), (100.0, 60.0), (119.8, 120.0), (149.0, 120.0), (400.0, 150.0)] {
+            assert_eq!(last_line_end(25, limit, line), end, "{limit}");
+        }
+        assert_eq!(last_line_end(0, 100.0, line), 0.0);
+        assert_eq!(last_line_end(25, 100.0, |_| None), 0.0);
+        let block = FlowBlock { top: 10.0, bottom: 160.0, lines: true };
+        let pages = super::page_ranges(&[block], 100.0, |_, limit| last_line_end(25, limit, line));
+        assert_eq!(pages, [(0.0, 70.0), (70.0, 160.0)]);
     }
 
     #[test]
@@ -305,19 +342,19 @@ mod tests {
     #[test]
     fn short_chapter_is_one_page() {
         let blocks = [text(0.0, 3, 30.0), text(106.0, 2, 30.0)];
-        assert_eq!(page_ranges(&blocks, 500.0), vec![(0.0, 166.0)]);
+        assert_eq!(page_ranges(&blocks, 500.0, 30.0), vec![(0.0, 166.0)]);
     }
 
     #[test]
     fn empty_chapter_is_one_page() {
-        assert_eq!(page_ranges(&[], 500.0), vec![(0.0, 0.0)]);
+        assert_eq!(page_ranges(&[], 500.0, 30.0), vec![(0.0, 0.0)]);
     }
 
     #[test]
     fn cuts_between_lines_never_through_one() {
         // One long paragraph of 30px lines; a 100px page holds 3 whole lines.
         let blocks = [text(0.0, 10, 30.0)];
-        let pages = page_ranges(&blocks, 100.0);
+        let pages = page_ranges(&blocks, 100.0, 30.0);
         assert_eq!(pages, vec![(0.0, 90.0), (90.0, 180.0), (180.0, 270.0), (270.0, 300.0)]);
         for (s, e) in &pages {
             assert!(e - s <= 100.0);
@@ -330,25 +367,25 @@ mod tests {
         // Paragraph ends at 90, next starts at 106; the page limit (100) falls
         // in the margin.
         let blocks = [text(0.0, 3, 30.0), text(106.0, 3, 30.0)];
-        assert_eq!(page_ranges(&blocks, 100.0), vec![(0.0, 100.0), (106.0, 196.0)]);
+        assert_eq!(page_ranges(&blocks, 100.0, 30.0), vec![(0.0, 100.0), (106.0, 196.0)]);
     }
 
     #[test]
     fn heading_moves_whole_to_next_page() {
         let blocks = [
             text(0.0, 2, 30.0),
-            FlowBlock { top: 70.0, bottom: 120.0, line: None },
+            FlowBlock { top: 70.0, bottom: 120.0, lines: false },
             text(140.0, 2, 30.0),
         ];
-        let pages = page_ranges(&blocks, 100.0);
+        let pages = page_ranges(&blocks, 100.0, 30.0);
         assert_eq!(pages[0], (0.0, 70.0));
         assert_eq!(pages[1].0, 70.0);
     }
 
     #[test]
     fn image_taller_than_a_page_is_cut_rather_than_looping() {
-        let blocks = [FlowBlock { top: 0.0, bottom: 250.0, line: None }];
-        let pages = page_ranges(&blocks, 100.0);
+        let blocks = [FlowBlock { top: 0.0, bottom: 250.0, lines: false }];
+        let pages = page_ranges(&blocks, 100.0, 30.0);
         assert_eq!(pages, vec![(0.0, 100.0), (100.0, 200.0), (200.0, 250.0)]);
     }
 
@@ -363,7 +400,7 @@ mod tests {
             blocks.push(b);
         }
         let page_h = 611.0;
-        let pages = page_ranges(&blocks, page_h);
+        let pages = page_ranges(&blocks, page_h, lh);
         assert!(pages.len() > 1);
         for w in pages.windows(2) {
             assert!(w[0].1 <= w[1].0 + 1e-9, "pages overlap: {w:?}");
@@ -381,12 +418,5 @@ mod tests {
             }
         }
         assert_eq!(pages.last().unwrap().1, blocks.last().unwrap().bottom);
-    }
-
-    #[test]
-    fn line_pitch_snaps_guess_to_measured_height() {
-        assert!((line_pitch(94.35, 31.0) - 31.45).abs() < 1e-9);
-        assert!((line_pitch(31.45, 30.0) - 31.45).abs() < 1e-9);
-        assert_eq!(line_pitch(0.0, 31.45), 31.45);
     }
 }

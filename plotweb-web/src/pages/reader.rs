@@ -874,7 +874,10 @@ fn native_repaginate(
             }
         };
         let Some(frame) = el.parent_node() else { return };
-        let (vw, page_h) = (frame.client_width(), frame.client_height());
+        // How far down the frame the text starts is the frame's padding, whatever the
+        // stylesheet gives it at this width.
+        let above = el.get_layout_bounds().map_or(0.0, |(_, y, _, _)| y as f64);
+        let (vw, page_h) = (frame.client_width(), reader_pager::page_height(frame.client_height(), above));
         if vw <= 1.0 || page_h <= 1.0 {
             retry();
             return;
@@ -902,7 +905,7 @@ fn native_repaginate(
             return;
         }
         pager.cut.set((generation, reader_pager::text_height(&el)));
-        let ranges = reader_pager::page_ranges(&reader_pager::flow_blocks(&el), page_h);
+        let ranges = reader_pager::pages(&el, page_h);
         let total = ranges.len() as i32;
         let spans = reader_pager::section_spans(&el, &ranges);
         let page = match pager.current_chapter.get() {
