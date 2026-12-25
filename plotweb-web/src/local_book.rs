@@ -1744,6 +1744,10 @@ fn rescue_from(
     if let Err(e) = plotweb_crdt::project::link_defaults::carry(base_project, ours, &mut fresh) {
         log::warn!("local-first: rescue: new links' defaults were not carried: {e}");
     }
+    // Whether each manuscript is spellchecked, the same way.
+    if let Err(e) = plotweb_crdt::project::spellcheck::carry(base_project, ours, &mut fresh) {
+        log::warn!("local-first: rescue: the spellcheck switches were not carried: {e}");
+    }
     Ok(Rescue { project: fresh, dropped, structure })
 }
 
@@ -2065,6 +2069,7 @@ pub(crate) fn open_page(book_id: &str, store: AppStore) -> u64 {
         store.current_book.set(None);
         store.binder.set(None);
         store.text_presets.set(Default::default());
+        store.spelling.set(Default::default());
         store.opened.set(None);
         store.no_storage.set(false);
         store.structure_notice.set(None);
@@ -2100,6 +2105,7 @@ pub(crate) fn forget_account(store: AppStore) {
         store.current_book.set(None);
         store.binder.set(None);
         store.text_presets.set(Default::default());
+        store.spelling.set(Default::default());
         store.opened.set(None);
         store.no_storage.set(false);
         store.structure_notice.set(None);
@@ -3052,6 +3058,9 @@ pub fn project(store: AppStore) {
         if store.text_presets.with(|p| !p.is_empty()) {
             store.text_presets.set(Default::default());
         }
+        if store.spelling.with(|s| *s != Default::default()) {
+            store.spelling.set(Default::default());
+        }
         project_chapters(store);
         project_notes(store);
     }
@@ -3127,6 +3136,11 @@ fn project_tree(store: AppStore) -> bool {
         let presets = plotweb_crdt::project::presets::looks(project);
         if store.text_presets.with(|p| *p != presets) {
             store.text_presets.set(presets);
+        }
+        // For a book without a binder too: its editors read the switch.
+        let spelling = crate::binder_model::Spelling::of(project, &view);
+        if store.spelling.with(|s| *s != spelling) {
+            store.spelling.set(spelling);
         }
         let view = on.then_some(view);
         if store.binder.with(|b| *b != view) {
@@ -4949,6 +4963,19 @@ mod tests {
         native::apply(&mut ours, |p| native::add_chapter(p, "c-new", "New")).unwrap();
         let got = rescue(&ours, server, &["c-new".to_string()].into()).unwrap_or_else(|e| panic!("{e}")).project;
         assert_eq!(link_defaults::defaults(&got, &root), want);
+    }
+
+    /// And a manuscript's spellcheck switch.
+    #[test]
+    fn a_409_carries_the_spellcheck_switch() {
+        use plotweb_crdt::project::{native, spellcheck};
+        let mut server = sample_project();
+        let root = server.manuscripts().into_keys().next().unwrap().0;
+        let mut ours = Project::load(&server.save()).unwrap();
+        ours.change(|p| spellcheck::set(p, &root, false)).unwrap();
+        native::apply(&mut ours, |p| native::add_chapter(p, "c-new", "New")).unwrap();
+        let got = rescue(&ours, server, &["c-new".to_string()].into()).unwrap_or_else(|e| panic!("{e}")).project;
+        assert!(!spellcheck::on(&got, &root));
     }
 
     /// The project's text presets, which nothing in this build edits, are the server's after a

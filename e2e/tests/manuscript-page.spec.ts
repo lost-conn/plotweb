@@ -77,6 +77,7 @@ test("wide: the cards beside the settings, which stay in reach however far the c
     "What readers see",
     "Beta readers",
     "Typography",
+    "Spelling",
     "Word goals",
     /^Statuses\s*for the whole project$/,
   ]);

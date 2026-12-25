@@ -174,7 +174,7 @@ where
 
     let open_spell_menu = move || {
         // Nor over text its own document is about to replace: the word's place would move.
-        if !store.spellcheck_enabled.get() || state.read_only.get() || chapter_handle.get().is_read_only() {
+        if !pane.spell.get().get() || state.read_only.get() || chapter_handle.get().is_read_only() {
             spell_menu.set(None);
             return;
         }

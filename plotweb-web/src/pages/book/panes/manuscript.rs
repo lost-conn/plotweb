@@ -90,6 +90,14 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
             crate::local_project::binder_set_show_titles(&state.bid_signal.get(), &root, !meta.show_titles);
         }
     };
+    let spellchecked = move || {
+        manuscript(state, store).is_none_or(|(root, _)| store.spelling.with(|s| s.manuscript(&root)))
+    };
+    let toggle_spellcheck = move || {
+        if let Some((root, _)) = manuscript(state, store) {
+            crate::local_project::set_spellcheck(&state.bid_signal.get(), &root, !spellchecked());
+        }
+    };
     let below = move || titles_below(&levels(), page_level());
     let save_levels = move || {
         let wanted = parse_stack(&binder_levels_text.get());
@@ -283,6 +291,21 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         h4 { class: "mv-group-title", "Typography" }
                         div { class: "mv-help", "The fonts, spacing and indents you write in and readers see." }
                         button { class: "mv-link", id: "ms-typography-open", onclick: move || tools::typography(state, store), "Open Typography" }
+                    }
+
+                    div { class: "mv-group", id: "ms-spelling",
+                        h4 { class: "mv-group-title", "Spelling" }
+                        div { class: "mv-help",
+                            "Underline misspelled words while you write in this manuscript, and in notes you open while working on it."
+                        }
+                        div { class: "mv-switch", id: "ms-spellcheck",
+                            Switch {
+                                size: "sm",
+                                label: "Spellcheck",
+                                checked_fn: spellchecked,
+                                onchange: toggle_spellcheck,
+                            }
+                        }
                     }
 
                     {super::word_goal::render(__scope, state, store, pane)}

@@ -128,6 +128,48 @@ impl BinderRow {
     }
 }
 
+/// Which manuscripts are not spellchecked (`plotweb_crdt::project::spellcheck`), published
+/// for every open project, with its binder or without.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Spelling {
+    /// The roots of the manuscripts with it off. Empty, so is all the rest.
+    off: BTreeSet<String>,
+    /// The manuscript each node is in (kept only while some manuscript has it off).
+    of: BTreeMap<String, String>,
+    primary: Option<String>,
+}
+
+impl Spelling {
+    pub fn of(project: &Project, view: &BinderView) -> Spelling {
+        let off: BTreeSet<String> = view
+            .manuscripts
+            .iter()
+            .filter(|(root, _)| !plotweb_crdt::project::spellcheck::on(project, root))
+            .map(|(root, _)| root.clone())
+            .collect();
+        if off.is_empty() {
+            return Spelling::default();
+        }
+        let of = view.manuscript_of.iter().map(|(node, root)| (node.clone(), root.clone())).collect();
+        Spelling { off, of, primary: view.primary.clone() }
+    }
+
+    /// Whether manuscript `root` is spellchecked.
+    pub fn manuscript(&self, root: &str) -> bool {
+        !self.off.contains(root)
+    }
+
+    /// Whether an editor showing `node` (`None` for a note) is spellchecked, in a pane
+    /// whose open manuscript is `open`: by the node's own manuscript, else the open one,
+    /// else the primary.
+    pub fn editor(&self, node: Option<&str>, open: Option<&str>) -> bool {
+        node.and_then(|id| self.of.get(id).map(String::as_str))
+            .or(open)
+            .or(self.primary.as_deref())
+            .is_none_or(|root| self.manuscript(root))
+    }
+}
+
 /// Everything the binder renders.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BinderView {
@@ -2116,6 +2158,26 @@ mod tests {
         assert_eq!(link_access(Some(2), &link_unit(Some(&parts))), "Access: up to part 3");
         assert_eq!(link_access(None, &link_unit(Some(&parts))), "Access: all parts");
         assert_eq!(link_access(None, &link_unit(None)), "Access: all chapters");
+    }
+
+    #[test]
+    fn an_editor_is_spellchecked_by_its_own_manuscript_else_the_open_one() {
+        let (mut p, m) = two_manuscripts();
+        assert_eq!(Spelling::of(&p, &build("b", &p)), Spelling::default(), "everything is on");
+        p.change(|p| plotweb_crdt::project::spellcheck::set(p, "ms2", false)).unwrap();
+        let v = build("b", &p);
+        let s = Spelling::of(&p, &v);
+        assert!(s.manuscript(&m) && !s.manuscript("ms2"));
+        let in_ms2 = v.manuscript_of.iter().find(|(id, root)| *root == "ms2" && *id != "ms2").map(|(id, _)| id.clone());
+        let in_m = v.manuscript_of.iter().find(|(id, root)| **root == m && **id != m).map(|(id, _)| id.clone());
+        // A scene goes by its own manuscript, whichever is open.
+        assert!(!s.editor(Some(&in_ms2.expect("a part of ms2")), Some(&m)));
+        assert!(s.editor(Some(&in_m.expect("a part of the first")), Some("ms2")));
+        // A note, and a node in no manuscript, by the open one, else the primary.
+        assert!(!s.editor(None, Some("ms2")));
+        assert!(!s.editor(Some("a-note"), Some("ms2")));
+        assert!(s.editor(None, Some(&m)));
+        assert!(s.editor(None, None), "the primary is on");
     }
 
     #[test]

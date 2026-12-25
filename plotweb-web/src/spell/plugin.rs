@@ -76,7 +76,6 @@ const MAX_CACHED_BLOCKS: usize = 2048;
 /// all need a handle on the same state the plugin is reading.
 #[derive(Default)]
 pub struct SpellcheckShared {
-    enabled: Cell<bool>,
     generation: Cell<u64>,
     cache: RefCell<Cache>,
     /// The account's custom words and the open book's entity names, held here as
@@ -102,23 +101,9 @@ struct Cache {
 }
 
 impl SpellcheckShared {
-    /// A shared state that starts switched on.
-    pub fn new(enabled: bool) -> Rc<SpellcheckShared> {
-        let shared = SpellcheckShared::default();
-        shared.enabled.set(enabled);
-        Rc::new(shared)
-    }
-
-    /// Whether squiggles are being drawn.
-    pub fn enabled(&self) -> bool {
-        self.enabled.get()
-    }
-
-    /// Turn squiggles on or off. The plugin stays registered either way — a
-    /// disabled plugin simply contributes nothing, which keeps the undo history
-    /// (rebuilding the editor state to drop a plugin would not).
-    pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.set(enabled);
+    /// An empty state.
+    pub fn new() -> Rc<SpellcheckShared> {
+        Rc::default()
     }
 
     /// The current dictionary generation.
@@ -198,15 +183,27 @@ impl SpellcheckShared {
 
 // ── The plugin ───────────────────────────────────────────────────────────────
 
+/// One editor's switch: whether it draws squiggles, which is its manuscript's to say
+/// (two panes may show two manuscripts).
+pub type Switch = Rc<Cell<bool>>;
+
 /// Underlines misspellings in a rinch editor.
 pub struct SpellcheckPlugin {
     shared: Rc<SpellcheckShared>,
+    on: Switch,
 }
 
 impl SpellcheckPlugin {
-    /// A plugin reading `shared`.
+    /// A plugin reading `shared`, switched on.
     pub fn new(shared: Rc<SpellcheckShared>) -> SpellcheckPlugin {
-        SpellcheckPlugin { shared }
+        SpellcheckPlugin { shared, on: Rc::new(Cell::new(true)) }
+    }
+
+    /// Its switch. The plugin stays registered either way: switched off it contributes
+    /// nothing, which keeps the undo history (rebuilding the editor state to drop a
+    /// plugin would not).
+    pub fn switch(&self) -> Switch {
+        self.on.clone()
     }
 
     /// The shared state this plugin reads.
@@ -220,7 +217,7 @@ impl SpellcheckPlugin {
     /// ([`crate::spell::loader`]) supplied; the split exists so the tests can
     /// hand in a dictionary of their own.
     pub fn decorations_with(&self, state: &EditorState, speller: &Speller) -> DecorationSet {
-        if !self.shared.enabled() {
+        if !self.on.get() {
             return DecorationSet::empty();
         }
         let caret = collapsed_caret(&state.selection);
@@ -460,10 +457,9 @@ pub fn replace_word(
 
 thread_local! {
     /// One shared state per app, because there is one dictionary per app: the
-    /// account's words, the open book's names and the switch are the same for the
-    /// chapter editor and the note editor, and a second copy would be a second
-    /// thing to keep in step.
-    static SHARED: Rc<SpellcheckShared> = SpellcheckShared::new(true);
+    /// account's words and the open book's names are the same for every editor, and a
+    /// second copy would be a second thing to keep in step. The switch is each editor's.
+    static SHARED: Rc<SpellcheckShared> = SpellcheckShared::new();
 }
 
 /// The app-wide spellcheck state — the switch, the generation and the cache.
@@ -471,19 +467,18 @@ pub fn shared() -> Rc<SpellcheckShared> {
     SHARED.with(Rc::clone)
 }
 
-/// Register the spellchecker on `handle`, and make sure the dictionary is on its
-/// way if the switch is on.
+/// Register the spellchecker on `handle`, switched off until [`set_switch`] says
+/// otherwise, and hand back its switch.
 ///
 /// Call this on a freshly created editor, before any content is loaded:
 /// `EditorHandle::add_plugin` rebuilds the editor state, which discards the undo
 /// history. Registering twice is a no-op.
-pub fn register(handle: &crate::rinch_backend::EditorHandle) {
-    if !handle.add_plugin(Rc::new(SpellcheckPlugin::new(shared()))) {
-        return;
-    }
-    if shared().enabled() {
-        ensure_dictionary(handle);
-    }
+pub fn register(handle: &crate::rinch_backend::EditorHandle) -> Switch {
+    let plugin = SpellcheckPlugin::new(shared());
+    let switch = plugin.switch();
+    switch.set(false);
+    handle.add_plugin(Rc::new(plugin));
+    switch
 }
 
 /// Start (or join) the dictionary load, and repaint `handle` when it lands.
@@ -508,11 +503,13 @@ pub fn ensure_dictionary(handle: &crate::rinch_backend::EditorHandle) {
     });
 }
 
-/// Flip the switch: update the shared state, repaint, and load the dictionary if
-/// this is the first time it has been wanted.
-pub fn set_enabled(handle: &crate::rinch_backend::EditorHandle, enabled: bool) {
-    shared().set_enabled(enabled);
-    if enabled {
+/// Set `handle`'s switch: on a change, repaint, loading the dictionary if this is the
+/// first time it has been wanted. Saying what it already says does nothing.
+pub fn set_switch(handle: &crate::rinch_backend::EditorHandle, switch: &Switch, on: bool) {
+    if switch.replace(on) == on {
+        return;
+    }
+    if on {
         ensure_dictionary(handle);
     }
     force_redraw(handle);
@@ -599,7 +596,7 @@ mod tests {
     }
 
     fn plugin() -> (Rc<SpellcheckShared>, Rc<SpellcheckPlugin>) {
-        let shared = SpellcheckShared::new(true);
+        let shared = SpellcheckShared::new();
         (shared.clone(), Rc::new(SpellcheckPlugin::new(shared)))
     }
 
@@ -766,15 +763,15 @@ mod tests {
     #[test]
     fn the_switch_silences_the_plugin_without_unregistering_it() {
         let schema = plotweb_text::schema();
-        let (shared, p) = plugin();
+        let (_shared, p) = plugin();
         let state = state_with(doc_of(&schema, &["teh"]), p.clone());
         assert_eq!(
             ranges(&p.decorations_with(&state, &speller())),
             vec![(1, 4)]
         );
-        shared.set_enabled(false);
+        p.switch().set(false);
         assert!(p.decorations_with(&state, &speller()).is_empty());
-        shared.set_enabled(true);
+        p.switch().set(true);
         assert_eq!(
             ranges(&p.decorations_with(&state, &speller())),
             vec![(1, 4)]

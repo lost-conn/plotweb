@@ -903,6 +903,12 @@ pub(crate) fn change_link_defaults(
     .is_some()
 }
 
+/// Turn manuscript `root`'s spellcheck on or off (one native change, synced as
+/// `project:`).
+pub(crate) fn set_spellcheck(book_id: &str, root: &str, on: bool) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::spellcheck::set(p, root, on)).is_some()
+}
+
 /// A new entity note titled `title` at the end of the notes (as `$` makes one), named
 /// in scene `id`'s card `field` in the same change. Its id, if made.
 pub(crate) fn set_card_to_new_note(

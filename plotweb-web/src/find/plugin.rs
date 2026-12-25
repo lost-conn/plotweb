@@ -450,7 +450,7 @@ mod tests {
         let (shared, search) = plugin();
         shared.set_active(true);
         shared.set_search("rode", FindOptions::default());
-        let spell_shared = crate::spell::SpellcheckShared::new(true);
+        let spell_shared = crate::spell::SpellcheckShared::new();
         let spell = Rc::new(crate::spell::SpellcheckPlugin::new(spell_shared));
         let state = EditorState::create(
             Rc::new(plotweb_text::schema()),

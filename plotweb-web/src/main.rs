@@ -91,14 +91,11 @@ fn app() -> NodeHandle {
         }
     });
 
-    // Does this device want its writing spellchecked? Read before any editor
-    // exists, so the first chapter opened is already right (the default is on, so
-    // a slow read only ever turns it off a moment later — never on).
-    spell::settings::hydrate(store);
+    // Spellcheck is each manuscript's own setting now; drop what this device kept.
+    spell::settings::forget();
 
     // Does this device want the sidebar/toolbar/topbar to get out of the way while
-    // typing? Same "read before any editor exists" reasoning as spellcheck, just
-    // above.
+    // typing? Read before any editor exists, so the first chapter opened is already right.
     chrome_settings::hydrate(store);
     panes_settings::hydrate(store);
     editor_columns_settings::hydrate(store);

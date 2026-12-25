@@ -520,14 +520,18 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }
     });
 
-    // The switch. Held in the store so the Typography pane can flip it from a
-    // pane that knows nothing about editors.
+    // The switch is each manuscript's (synced with the project), so each pane's editor
+    // follows what it shows: a scene its own manuscript, a note the pane's open one.
     __scope.create_effect(move || {
-        let enabled = store.spellcheck_enabled.get();
-        let handles: Vec<_> = state.all_panes().iter().map(|p| p.handle.get()).collect();
-        if let Some((first, rest)) = handles.split_first() {
-            crate::spell::plugin::set_enabled(first, enabled);
-            rest.iter().for_each(crate::spell::plugin::force_redraw);
+        let spelling = store.spelling.get();
+        for pane in state.all_panes() {
+            let node = match pane.view.get() {
+                BookPane::Editor(id) => Some(id),
+                _ => None,
+            };
+            let open = open_ms::current(state.at(pane), store);
+            let on = spelling.editor(node.as_deref(), open.as_deref());
+            crate::spell::plugin::set_switch(&pane.handle.get(), &pane.spell.get(), on);
         }
     });
 

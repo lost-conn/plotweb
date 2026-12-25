@@ -53,6 +53,8 @@ pub(in crate::pages::book) struct PaneState {
     /// The pane's prose editor (rinch-editor-view), made once with the pane and reused
     /// for every node it opens, as the page's two editors were.
     pub handle: Signal<EditorHandle>,
+    /// That editor's spellcheck switch (`book_page` sets it by the pane's manuscript).
+    pub spell: Signal<crate::spell::plugin::Switch>,
     /// Which tools the surface wears: the mode of the node it last opened.
     pub mode: Signal<Mode>,
     /// The node whose text the editor model holds. `None` during the fetch window of a
@@ -149,10 +151,12 @@ impl PartialEq for PaneState {
 impl PaneState {
     /// A new pane `id` showing the manuscript view, with a fresh editor.
     pub fn new(id: PaneId, manuscript: Signal<Option<String>>) -> Self {
+        let (handle, spell) = spellchecked_editor(id);
         PaneState {
             id,
             view: Signal::new(BookPane::Chapters),
-            handle: Signal::new(spellchecked_editor(id)),
+            handle: Signal::new(handle),
+            spell: Signal::new(spell),
             mode: Signal::new(Mode::Scene),
             loaded: Signal::new(None),
             dirty: Signal::new(false),

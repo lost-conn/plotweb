@@ -52,12 +52,12 @@ pub(super) struct SpellMenu {
 /// Registration has to happen *here* rather than after the editor is mounted:
 /// adding a plugin rebuilds the editor state, which discards the undo history,
 /// and this is the one moment there is none to lose. The plugin stays registered
-/// whether or not spellcheck is switched on — the switch lives in the plugin's
-/// shared state (see `crate::spell::plugin`), so flipping it costs a repaint
-/// rather than the author's undo stack.
-pub(super) fn spellchecked_editor(pane: crate::panes_model::PaneId) -> EditorHandle {
+/// whether or not spellcheck is switched on: flipping the switch handed back with the
+/// editor (see `crate::spell::plugin`) costs a repaint rather than the author's undo
+/// stack.
+pub(super) fn spellchecked_editor(pane: crate::panes_model::PaneId) -> (EditorHandle, crate::spell::plugin::Switch) {
     let handle = crate::rinch_backend::create_editor();
-    crate::spell::plugin::register(&handle);
+    let spell = crate::spell::plugin::register(&handle);
     // The find panel's highlighter, registered here for exactly the same reason
     // and at exactly the same moment: `add_plugin` rebuilds the editor state and
     // discards the undo history, so both plugins go on before there is any.
@@ -72,7 +72,7 @@ pub(super) fn spellchecked_editor(pane: crate::panes_model::PaneId) -> EditorHan
     handle.set_placeholder("");
     super::quote_highlight::register(&handle);
     crate::fonts::follow_text(&handle);
-    handle
+    (handle, spell)
 }
 
 /// What a container's empty editor says: its body is optional, and comes before what it

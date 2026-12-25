@@ -40,13 +40,9 @@ pub struct AppStore {
     /// render-side copy, local storage is the durable one, and the server holds the
     /// union across devices.
     pub user_dictionary: Signal<Vec<String>>,
-    /// Whether the chapter editor underlines misspellings, on **this device**.
-    ///
-    /// Held here so the Typography pane's switch and the editor's plugin read one
-    /// value; the durable copy is in local storage (see [`crate::spell::settings`]),
-    /// not on the account. Defaults on, and stays on until this device says
-    /// otherwise.
-    pub spellcheck_enabled: Signal<bool>,
+    /// Which manuscripts of the open project are not spellchecked (synced with it;
+    /// `binder_model::Spelling`).
+    pub spelling: Signal<crate::binder_model::Spelling>,
     /// What fades while the author writes, on this device (see
     /// [`crate::chrome_settings`]).
     pub chrome_fade: Signal<crate::chrome_settings::ChromeFade>,
@@ -171,7 +167,7 @@ impl AppStore {
             rescue_text: Signal::new(None),
             open_body: Signal::new(std::collections::HashMap::new()),
             user_dictionary: Signal::new(Vec::new()),
-            spellcheck_enabled: Signal::new(true),
+            spelling: Signal::new(Default::default()),
             chrome_fade: Signal::new(Default::default()),
             split_panes: Signal::new(true),
             editor_columns: Signal::new(false),

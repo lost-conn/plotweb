@@ -164,7 +164,7 @@ edit comes back; a label both renamed reads as the winner's) and the next write 
 
 **The manuscript page** (`panes/manuscript.rs`, `panes/ms_halves.rs`) is a header over two halves,
 **Content** (the outline of cards) and **Settings** (groups: Structure, What readers see, Beta
-readers, Typography, Word goals, Statuses), side by side from 1100px of the **pane's** width (`ms_halves::side_by_side`
+readers, Typography, Spelling, Word goals, Statuses), side by side from 1100px of the **pane's** width (`ms_halves::side_by_side`
 over `stage::drawn_width`, never the window's nor a container query, which rinch's desktop lacks), two
 tabs below it. Each half is mounted once and only its styles change with the width: never put one
 under an `if` on the width (it would drop what is half typed and build every card again). The header
@@ -210,6 +210,14 @@ rules (`plotweb_common::link_defaults`, `plotweb_crdt::project::link_defaults`, 
 schema stays 1, `PushRefusal::LinkDefaults`, no edit of the project, carried by the 409 rescue each on its own, copied
 by *Duplicate as draft*). Only the create sheet reads them (`BinderView.link_defaults`): the request names the
 figures, the server never looks, and a link already made never changes.
+
+**Spellcheck is each manuscript's** (the Spelling group of its Settings; on unless turned off), synced: one key on
+`manuscripts.{root}`, `spellcheck` (bool, written only as `false`; turning it on removes it), by the rules of
+`link_pinned` (`plotweb_crdt::project::spellcheck`, the only writer; **frozen format**, schema stays 1,
+`PushRefusal::Spellcheck`, no edit of the project, carried by the 409 rescue, copied by *Duplicate as draft*). The
+client publishes `AppStore::spelling` (`binder_model::Spelling`, for a book without a binder too) and each pane's
+editor follows it through its plugin's own switch (`spell::plugin::Switch`): a scene by its manuscript, a note by the
+pane's open one (not the primary, whose fonts a note takes). The old per-device switch is deleted at start.
 
 **The app itself, offline (web)** — `plotweb-web/sw.js` keeps the app on the device, so that after one
 visit it opens with no server. A *build* is one `index.html` and every file it names: Trunk writes the
