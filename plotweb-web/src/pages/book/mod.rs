@@ -6,6 +6,7 @@ use wasm_bindgen::JsCast;
 use rinch::prelude::*;
 use rinch_core::use_store;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
+use plotweb_common::text_preset;
 use plotweb_common::{
     BetaFeedback, BetaReaderLink, Book,
     NoteTree,
@@ -414,6 +415,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
     __scope.create_effect(move || {
         fonts::load_fonts(&open_ms::all_fonts(store));
     });
+    // And those of the text presets that what is shown here names.
+    __scope.create_effect(move || store.text_presets.with(fonts::follow_presets));
 
     // Whether anything here can be changed (see the field). Written only when that
     // changes, so nothing drawn under it is redrawn by an ordinary edit.
@@ -1050,6 +1053,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     {move || pane_font_css(p.id, &open_ms::fonts_of(store, open_ms::fonts_root_of(state, store, p).as_deref()))}
                 }
             }
+            // The project's text presets, in whatever of the page shows a text: the editors of
+            // scenes and notes, an old version in History.
+            style { {move || store.text_presets.with(|p| text_preset::css(p, ".book-workspace"))} }
             if split {
                 style { {css::STAGE_CSS} }
             }
@@ -1336,7 +1342,7 @@ fn page_font_css(fs: &plotweb_common::FontSettings) -> String {
     let h1 = fs.h1.as_deref().unwrap_or("Macondo Swash Caps");
     let body = fs.body.as_deref().unwrap_or("Playwrite DE Grund");
     format!(
-        ".book-workspace {{ --rinch-font-family: '{body}', serif; font-family: '{body}', serif; }}
+        ".book-workspace {{ --rinch-font-family: '{body}', serif; font-family: '{body}', serif; --pw-text-font: '{body}', serif; }}
          .book-workspace h1, .book-workspace h2,
          .book-workspace h3, .book-workspace h4,
          .book-workspace h5, .book-workspace h6,
@@ -1344,7 +1350,7 @@ fn page_font_css(fs: &plotweb_common::FontSettings) -> String {
          .book-workspace .book-sidebar-title,
          .book-workspace .ws-book-title,
          .book-workspace .brow-wrap.ms .btitle,
-         .book-workspace .manuscript-view .mv-stack {{ font-family: '{h1}', cursive; }}
+         .book-workspace .manuscript-view .mv-stack {{ font-family: '{h1}', cursive; --pw-text-font: '{h1}', cursive; }}
          .book-workspace .editor-topbar .rinch-text,
          .book-workspace .editor-topbar .editor-title-input input {{ font-family: '{h1}', cursive; }}"
     )
@@ -1359,6 +1365,9 @@ fn page_font_css(fs: &plotweb_common::FontSettings) -> String {
 /// otherwise win — hence the wrapper ids, and the pane's attribute before them. That
 /// attribute raises these rules above EDITOR_CSS's own centred/right-aligned paragraph
 /// rule (`text-indent: 0`), so that rule is repeated here at the same specificity, after.
+///
+/// Every font given to text is also `--pw-text-font`: what stands in for a text preset's font
+/// that is not there (`plotweb_common::text_preset::AROUND_VAR`).
 fn pane_font_css(pane: u32, fs: &plotweb_common::FontSettings) -> String {
     let h1 = fs.h1.as_deref().unwrap_or("Macondo Swash Caps");
     let h2 = fs.h2.as_deref().unwrap_or("Macondo Swash Caps");
@@ -1379,13 +1388,13 @@ fn pane_font_css(pane: u32, fs: &plotweb_common::FontSettings) -> String {
             .join(",\n")
     };
     format!(
-        "[data-pane=\"{pane}\"] .editor-content {{ font-family: '{body}', serif; }}
+        "[data-pane=\"{pane}\"] .editor-content {{ font-family: '{body}', serif; --pw-text-font: '{body}', serif; }}
          {p} {{ margin: 0 0 {p_spacing}px 0; text-indent: {p_indent}px; }}
-         {h1s} {{ font-family: '{h1}', cursive; text-indent: {h_indent}px; }}
-         {h2s} {{ font-family: '{h2}', cursive; text-indent: {h_indent}px; }}
-         {h3s} {{ font-family: '{h3}', cursive; text-indent: {h_indent}px; }}
-         {bq} {{ font-family: '{quote}', serif; }}
-         {code_sel} {{ font-family: '{code}', monospace; }}
+         {h1s} {{ font-family: '{h1}', cursive; --pw-text-font: '{h1}', cursive; text-indent: {h_indent}px; }}
+         {h2s} {{ font-family: '{h2}', cursive; --pw-text-font: '{h2}', cursive; text-indent: {h_indent}px; }}
+         {h3s} {{ font-family: '{h3}', cursive; --pw-text-font: '{h3}', cursive; text-indent: {h_indent}px; }}
+         {bq} {{ font-family: '{quote}', serif; --pw-text-font: '{quote}', serif; }}
+         {code_sel} {{ font-family: '{code}', monospace; --pw-text-font: '{code}', monospace; }}
          {aligned} {{ text-indent: 0; }}",
         p = ed("p"),
         h1s = ed("h1"),

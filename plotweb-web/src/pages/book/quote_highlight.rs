@@ -148,7 +148,7 @@ mod tests {
     use rinch_editor_core::{Schema, Selection};
 
     fn editing(html: &str) -> EditorState {
-        let schema = Rc::new(Schema::starter_kit());
+        let schema = Rc::new(plotweb_text::schema());
         let slice = rinch_editor_core::serialize::slice_from_html(&schema, html).unwrap();
         let doc = schema.branch("doc", slice.content).unwrap();
         let mut plugins = rinch_editor_core::default_plugins();

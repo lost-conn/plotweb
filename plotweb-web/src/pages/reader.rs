@@ -6,7 +6,7 @@ use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use plotweb_common::{
     BetaBookmark, BetaChapterSummary, BetaFeedback, BetaReaderView, Book, Chapter,
     CreateBetaFeedbackRequest, CreateBetaReplyRequest, CreateBookmarkRequest, ReaderPage,
-    ReaderPageContent, UpdateReadingProgressRequest, tree::PageKind,
+    ReaderPageContent, UpdateReadingProgressRequest, text_preset, tree::PageKind,
 };
 
 use crate::api;
@@ -1544,6 +1544,8 @@ fn load_preview_from_lists(
                         bookmarks: Vec::new(),
                         pages: None,
                         downloads: false,
+                        // An older server's: what names a preset is shown as normal text.
+                        presets: Default::default(),
                     });
                 }
                 (Err(e), _) | (_, Err(e)) => error_msg.set(Some(e.message)),
@@ -1839,7 +1841,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             // Each section is sanitised by itself, so nothing in one can reach out of
             // its wrapper; what is added around them is ours.
             let html = reader_place::page_html(&open, |content| {
-                editor_utils::html_to_show(&editor_utils::content_to_display_html(content))
+                editor_utils::content_to_show(content)
             });
             current_chapter.set(Some(open));
             // `current_chapter.set` above queues the render of the branch that
@@ -1983,6 +1985,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                         if let Some(ref fs) = data.font_settings {
                             fonts::load_book_fonts(fs);
                         }
+                        fonts::load_presets(data.presets.values());
                         bookmarks.set(data.bookmarks.clone());
                         let resume = data.last_chapter_id.clone();
                         let resume_page = data.last_page as i32;
@@ -2095,6 +2098,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                         if let Some(fs) = &data.font_settings {
                             fonts::load_book_fonts(fs);
                         }
+                        fonts::load_presets(data.presets.values());
                         show(data);
                     }
                     Err(_) => load_preview_from_lists(bid.clone(), manuscript.clone(), error_msg, show),
@@ -2534,6 +2538,11 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             style { {READER_CSS} }
             style { {editor_utils::EDITOR_CSS} }
 
+            // The text presets the book uses.
+            style {
+                {move || view_data.with(|d| d.as_ref().map(|d| text_preset::css(&d.presets, ".reader-content")).unwrap_or_default())}
+            }
+
             // Font styles from book settings
             style {
                 {move || {
@@ -2558,13 +2567,13 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                          .feedback-tooltip {{ font-family: '{body}', serif; }}
                          .feedback-tooltip .rinch-button {{ font-family: '{body}', serif; }}
                          .feedback-tooltip-quote {{ font-family: '{body}', serif; }}
-                         .reader-content {{ font-family: '{body}', serif; }}
+                         .reader-content {{ font-family: '{body}', serif; --pw-text-font: '{body}', serif; }}
                          .reader-content p {{ margin: 0 0 {p_spacing}px 0; text-indent: {p_indent}px; }}
                          .reader-welcome h2 {{ font-family: '{h1}', cursive; }}
                          .reader-content h1, .reader-content h2,
                          .reader-content h3, .reader-content .rd-scene-title,
-                         .reader-chapter-item.part {{ font-family: '{h1}', cursive; }}
-                         .reader-content blockquote {{ font-family: '{quote}', serif; }}"
+                         .reader-chapter-item.part {{ font-family: '{h1}', cursive; --pw-text-font: '{h1}', cursive; }}
+                         .reader-content blockquote {{ font-family: '{quote}', serif; --pw-text-font: '{quote}', serif; }}"
                     )
                 }}
             }

@@ -82,6 +82,10 @@ pub struct AppStore {
     /// project after every local op and every merged sync round
     /// (`local_book::project`).
     pub binder: Signal<Option<crate::binder_model::BinderView>>,
+    /// How the text of each of the open project's presets looks
+    /// (`plotweb_common::text_preset`): of any project open here, its binder on or not. Empty
+    /// for a book that is none, whose texts then show as normal text.
+    pub text_presets: Signal<plotweb_common::text_preset::Looks>,
     /// The book the page has open and the document its structure is read from, set each
     /// time its view is rebuilt (`local_book::project`); `None` while it is opening.
     /// With `binder` it says whether the page shows the binder or, read-only, a plain
@@ -177,6 +181,7 @@ impl AppStore {
             not_stored: Signal::new(Vec::new()),
             structure_notice: Signal::new(None),
             binder: Signal::new(None),
+            text_presets: Signal::new(Default::default()),
             opened: Signal::new(None),
             no_storage: Signal::new(false),
             signed_elsewhere: Signal::new(false),

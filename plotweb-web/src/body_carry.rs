@@ -20,7 +20,7 @@
 use std::rc::Rc;
 
 use rinch_editor_collab::CollabSession;
-use rinch_editor_core::{Fragment, Node, Schema};
+use rinch_editor_core::{Fragment, Node};
 
 /// What [`carry`] found.
 #[derive(Debug)]
@@ -58,7 +58,7 @@ pub(crate) fn carry(seed: &[u8], ours: &[u8], theirs: &[u8]) -> Carry {
 
 /// [`carry`] for two copies already known to share no history.
 fn carry_unrelated(seed: &[u8], ours: &[u8], theirs: &[u8]) -> Carry {
-    let schema = Rc::new(Schema::starter_kit());
+    let schema = Rc::new(plotweb_text::schema());
     let read = |bytes: &[u8]| -> Option<Node> {
         CollabSession::from_bytes(bytes).ok()?.projected_doc(&schema).ok()
     };
@@ -235,12 +235,12 @@ mod tests {
     use rinch_editor_core::serialize::DocNode;
 
     struct Bodies {
-        schema: Rc<Schema>,
+        schema: Rc<rinch_editor_core::Schema>,
     }
 
     impl Bodies {
         fn new() -> Self {
-            Self { schema: Rc::new(Schema::starter_kit()) }
+            Self { schema: Rc::new(plotweb_text::schema()) }
         }
         /// A document of the given paragraphs.
         fn doc(&self, paragraphs: &[&str]) -> Node {

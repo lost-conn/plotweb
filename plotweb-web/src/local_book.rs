@@ -2064,6 +2064,7 @@ pub(crate) fn open_page(book_id: &str, store: AppStore) -> u64 {
         HELD.with(|h| *h.borrow_mut() = held);
         store.current_book.set(None);
         store.binder.set(None);
+        store.text_presets.set(Default::default());
         store.opened.set(None);
         store.no_storage.set(false);
         store.structure_notice.set(None);
@@ -2098,6 +2099,7 @@ pub(crate) fn forget_account(store: AppStore) {
     rinch_core::untracked(|| {
         store.current_book.set(None);
         store.binder.set(None);
+        store.text_presets.set(Default::default());
         store.opened.set(None);
         store.no_storage.set(false);
         store.structure_notice.set(None);
@@ -3047,6 +3049,9 @@ pub fn project(store: AppStore) {
         if store.binder.with(|b| b.is_some()) {
             store.binder.set(None);
         }
+        if store.text_presets.with(|p| !p.is_empty()) {
+            store.text_presets.set(Default::default());
+        }
         project_chapters(store);
         project_notes(store);
     }
@@ -3118,6 +3123,10 @@ fn project_tree(store: AppStore) -> bool {
             // Spawned: never fetch from inside this borrow.
             let bid = state.book_id.clone();
             crate::local_store::spawn(async move { all_sections_once(&bid, store) });
+        }
+        let presets = plotweb_crdt::project::presets::looks(project);
+        if store.text_presets.with(|p| *p != presets) {
+            store.text_presets.set(presets);
         }
         let view = on.then_some(view);
         if store.binder.with(|b| *b != view) {
@@ -4940,6 +4949,29 @@ mod tests {
         native::apply(&mut ours, |p| native::add_chapter(p, "c-new", "New")).unwrap();
         let got = rescue(&ours, server, &["c-new".to_string()].into()).unwrap_or_else(|e| panic!("{e}")).project;
         assert_eq!(link_defaults::defaults(&got, &root), want);
+    }
+
+    /// The project's text presets, which nothing in this build edits, are the server's after a
+    /// 409: one made or changed there meanwhile stays, and none is dropped.
+    #[test]
+    fn a_409_leaves_the_text_presets_as_the_server_has_them() {
+        use plotweb_common::text_preset::{Look, Preset};
+        use plotweb_crdt::project::{native, presets};
+        let preset = |id: &str, font: &str| Preset {
+            id: id.into(),
+            name: id.into(),
+            look: Look { font: Some(font.into()), size: None },
+            order: 0,
+        };
+        let mut server = sample_project();
+        server.change(|p| presets::set(p, &preset("letter", "Lora"))).unwrap();
+        let mut ours = Project::load(&server.save()).unwrap();
+        native::apply(&mut ours, |p| native::add_chapter(p, "c-new", "New")).unwrap();
+        server.change(|p| presets::set(p, &preset("letter", "Karla"))).unwrap();
+        server.change(|p| presets::set(p, &preset("log", "Arvo"))).unwrap();
+        let want = presets::list(&server);
+        let got = rescue(&ours, server, &["c-new".to_string()].into()).unwrap_or_else(|e| panic!("{e}")).project;
+        assert_eq!(presets::list(&got), want);
     }
 
     /// Natively a replacement's publish (and its keep, which asks the open book for the

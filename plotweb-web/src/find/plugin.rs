@@ -267,7 +267,7 @@ mod tests {
     }
 
     fn state_with(doc: Node, plugin: Rc<SearchHighlightPlugin>) -> EditorState {
-        EditorState::create(Rc::new(Schema::starter_kit()), doc, vec![plugin])
+        EditorState::create(Rc::new(plotweb_text::schema()), doc, vec![plugin])
     }
 
     /// The decorated ranges carrying `class`, in document order.
@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn a_closed_panel_paints_nothing() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (_shared, p) = plugin();
         let state = state_with(doc_of(&schema, &["She rode out"]), p);
         assert!(state.decorations().is_empty());
@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn every_hit_is_decorated_over_exactly_its_own_range() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (shared, p) = plugin();
         shared.set_active(true);
         shared.set_search("rode", FindOptions::default());
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn the_current_hit_gets_a_second_decoration_over_the_same_range() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (shared, p) = plugin();
         shared.set_active(true);
         shared.set_search("rode", FindOptions::default());
@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn a_current_index_past_the_end_simply_highlights_nothing_extra() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (shared, p) = plugin();
         shared.set_active(true);
         shared.set_search("rode", FindOptions::default());
@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn the_switches_change_what_is_painted() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (shared, p) = plugin();
         shared.set_active(true);
         let state = state_with(doc_of(&schema, &["Cat cat catalogue"]), p);
@@ -373,7 +373,7 @@ mod tests {
 
     #[test]
     fn an_empty_query_paints_nothing_even_while_open() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (shared, p) = plugin();
         shared.set_active(true);
         shared.set_search("", FindOptions::default());
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn clearing_the_shared_state_stops_the_painting() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (shared, p) = plugin();
         shared.set_active(true);
         shared.set_search("rode", FindOptions::default());
@@ -400,7 +400,7 @@ mod tests {
     /// reported against the old one.
     #[test]
     fn the_highlights_follow_a_replace_without_being_remapped() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (shared, p) = plugin();
         shared.set_active(true);
         shared.set_search("cat", FindOptions::default());
@@ -446,14 +446,14 @@ mod tests {
     /// have distinct keys, so adding one does not displace the other.
     #[test]
     fn the_two_decoration_plugins_coexist_in_one_state() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (shared, search) = plugin();
         shared.set_active(true);
         shared.set_search("rode", FindOptions::default());
         let spell_shared = crate::spell::SpellcheckShared::new(true);
         let spell = Rc::new(crate::spell::SpellcheckPlugin::new(spell_shared));
         let state = EditorState::create(
-            Rc::new(Schema::starter_kit()),
+            Rc::new(plotweb_text::schema()),
             doc_of(&schema, &["She rode out"]),
             vec![search, spell],
         );

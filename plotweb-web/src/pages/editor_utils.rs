@@ -133,21 +133,26 @@ pub fn editor_content_json(handle: &EditorHandle) -> Option<String> {
 /// reader, the history preview).
 ///
 /// New content is `DocNode` JSON (the editor's durable save shape): deserialize
-/// it against the starter-kit schema and project it with `node_to_html` — the
+/// it against the schema of our texts (`plotweb_text`) and project it with `node_to_html` — the
 /// same HTML the editor renders. Legacy content (chapter Markdown / note HTML)
-/// falls back to `markdown_to_html`. Callers still pass the result through
-/// [`html_to_show`] before injecting it into the DOM.
+/// falls back to `markdown_to_html`. What goes into the DOM is [`content_to_show`].
 pub fn content_to_display_html(content: &str) -> String {
     let trimmed = content.trim_start();
     if trimmed.starts_with('{') {
         if let Ok(docnode) = serde_json::from_str::<DocNode>(trimmed) {
-            let schema = rinch_editor_core::Schema::starter_kit();
-            if let Ok(node) = schema.node_from_doc(&docnode) {
+            if let Ok(node) = plotweb_text::schema().node_from_doc(&docnode) {
                 return rinch_editor_core::serialize::node_to_html(&node);
             }
         }
     }
     markdown_to_html(content)
+}
+
+/// Stored content made ready for `set_inner_html` ([`content_to_display_html`], sanitized),
+/// the text presets it names known to [`crate::fonts`].
+pub fn content_to_show(content: &str) -> String {
+    crate::fonts::text_names(plotweb_common::text_preset::named_in(content));
+    html_to_show(&content_to_display_html(content))
 }
 
 /// Count words in the editor's current document (whitespace-separated words across
@@ -1290,7 +1295,7 @@ mod text_align_tests {
     /// left where `EditorState::create` puts it — inside that paragraph — so
     /// `text_align_of` resolves the paragraph as the selection's parent.
     fn state_with_paragraph_attrs(attrs: Attrs) -> EditorState {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let para = schema
             .create_node(
                 "paragraph",

@@ -13,6 +13,8 @@
 //!   keeps is written out again, escaped, for rinch-dom to read. Nothing of the input's
 //!   own markup is passed on.
 
+use plotweb_common::text_preset::{class, id_of_class};
+
 /// Element names permitted in rendered prose: everything the editor writes
 /// (`node_to_html` over its schema; a test holds the two together) and what legacy bodies
 /// hold.
@@ -24,9 +26,10 @@ const ALLOWED_TAGS: &[&str] = &[
     "table", "thead", "tbody", "tfoot", "tr", "th", "td",
 ];
 
-/// Attributes kept as they are. `href` and `src` are checked and `style` is rewritten
-/// ([`kept_attr`]); every other attribute is dropped, `class` and `id` among them (they
-/// would take on the app's own styles and be found by its own lookups).
+/// Attributes kept as they are. `href` and `src` are checked, `style` is rewritten and a
+/// `class` is kept only where it is a text preset's ([`kept_attr`]); every other attribute is
+/// dropped, any other `class` and `id` among them (they would take on the app's own styles and
+/// be found by its own lookups).
 const PLAIN_ATTRS: &[&str] = &[
     "alt", "title", "width", "height", "start", "align", "lang", "dir",
     "colspan", "rowspan",
@@ -41,6 +44,7 @@ fn kept_attr(name: &str, value: &str) -> Option<String> {
     match name {
         "href" | "src" => safe_url(value).then(|| value.to_string()),
         "style" => kept_style(value),
+        "class" => id_of_class(value).and_then(class),
         _ => PLAIN_ATTRS.contains(&name).then(|| value.to_string()),
     }
 }
@@ -482,6 +486,10 @@ mod tests {
          "<p style=\"color: Red; background-color: hsl(0 50% 50% / 0.5)\">x</p>"),
         ("<span style=\"color: var(--x); background-color: url(//x/a.png)\">x</span>", "<span>x</span>"),
         ("<span style=\"color: red !important; background: red; color: expression(1)\">x</span>", "<span>x</span>"),
+        // A passage in a text preset, and no other class.
+        ("<span class=\"pw-preset-ships-log\">a</span>", "<span class=\"pw-preset-ships-log\">a</span>"),
+        ("<span class=\"pw-preset-a modal-overlay\">a</span><span class=\"pw-preset-\">b</span><span class=\"pw-preset-A.b\">c</span>",
+         "<span>a</span><span>b</span><span>c</span>"),
         // Code, tables, task lists.
         ("<pre>let a = &lt;b&gt;;\n  two</pre>", "<pre>let a = &lt;b&gt;;\n  two</pre>"),
         ("<table><tr><th colspan=\"2\">h</th></tr><tr><td rowspan=\"2\" style=\"width: 9999px\">c</td></tr></table>",
@@ -599,6 +607,7 @@ mod tests {
                 marked("lit", json!([{"type": "highlight", "attrs": {"color": "#ffee00"}}])),
                 marked("plain lit", mark("highlight")),
                 marked("red", json!([{"type": "text_color", "attrs": {"color": "rgb(200, 0, 0)"}}])),
+                marked("lettered", json!([{"type": "pw_preset", "attrs": {"id": "letter"}}])),
                 marked("low", mark("subscript")),
                 marked("high", mark("superscript")),
                 {"type": "hard_break"},
@@ -631,7 +640,7 @@ mod tests {
                 used(child, nodes, marks);
             }
         }
-        let schema = rinch_editor_core::Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (mut nodes, mut marks) = (BTreeSet::new(), BTreeSet::new());
         used(&doc, &mut nodes, &mut marks);
         assert_eq!(nodes, schema.nodes.keys().cloned().collect(), "a node type not tried here");
@@ -669,7 +678,7 @@ mod tests {
         let doc: DocNode = serde_json::from_value(doc).unwrap();
         let written = node_to_html(&schema.node_from_doc(&doc).unwrap());
         for part in ["<pre>", "color:rgb(200, 0, 0)", "background-color:#ffee00", "colspan=\"2\"",
-                     "rowspan=\"2\"", "data-checked=\"true\"", "start=\"4\"", "data-pm-type=\"embed\""] {
+                     "rowspan=\"2\"", "class=\"pw-preset-letter\"", "data-checked=\"true\"", "start=\"4\"", "data-pm-type=\"embed\""] {
             assert!(written.contains(part), "the editor no longer writes {part}: {written}");
         }
         assert_eq!(held(&sanitize_html(&written)), held(&written), "from {written}");

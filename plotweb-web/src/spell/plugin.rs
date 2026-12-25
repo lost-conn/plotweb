@@ -580,7 +580,7 @@ mod tests {
     /// (which sets its own selection afterwards) wants the rule silent, and the way
     /// to silence it honestly is a selection that is not a caret.
     fn state_with(doc: Node, plugin: Rc<SpellcheckPlugin>) -> EditorState {
-        let mut state = EditorState::create(Rc::new(Schema::starter_kit()), doc, vec![plugin]);
+        let mut state = EditorState::create(Rc::new(plotweb_text::schema()), doc, vec![plugin]);
         if state.doc.content_size() > 2 {
             state.selection = Selection::text(Pos(1), Pos(2));
         }
@@ -605,7 +605,7 @@ mod tests {
 
     #[test]
     fn a_misspelling_is_decorated_over_exactly_its_own_range() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (_shared, p) = plugin();
         // Positions: the paragraph opens at 0, so its text starts at 1.
         //            "She recieved the letter"
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn a_second_block_is_offset_by_the_first_blocks_size() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (_shared, p) = plugin();
         // "hello" is 5 chars, so the paragraph is 7 wide (0..7) and the second
         // paragraph's text starts at 8.
@@ -634,7 +634,7 @@ mod tests {
 
     #[test]
     fn a_collapsed_caret_in_or_against_the_word_withholds_its_squiggle() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (_shared, p) = plugin();
         let doc = doc_of(&schema, &["She recieved the letter"]);
         let sp = speller();
@@ -665,7 +665,7 @@ mod tests {
 
     #[test]
     fn an_entity_word_stops_being_a_misspelling() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (shared, p) = plugin();
         let state = state_with(doc_of(&schema, &["Elowen rode out"]), p.clone());
 
@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn an_unchanged_block_is_scanned_once_and_a_bump_clears_the_cache() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (shared, p) = plugin();
         let state = state_with(doc_of(&schema, &["teh", "teh", "alpha"]), p.clone());
         let sp = speller();
@@ -701,7 +701,7 @@ mod tests {
         // `recieved` written as three text nodes — `rec` + bold `ie` + `ved` —
         // which is what an author who bolded a couple of letters mid-word leaves
         // behind. The flat text is what gets checked, so it is still one word.
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let bold = Mark::simple(schema.mark_type("bold").unwrap().clone());
         let para = schema
             .branch(
@@ -725,7 +725,7 @@ mod tests {
 
     #[test]
     fn a_code_block_is_not_prose() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let code = schema
             .branch(
                 "code_block",
@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn inline_code_is_masked_without_shifting_what_follows() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let code = Mark::simple(schema.mark_type("code").unwrap().clone());
         let para = schema
             .branch(
@@ -765,7 +765,7 @@ mod tests {
 
     #[test]
     fn the_switch_silences_the_plugin_without_unregistering_it() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (shared, p) = plugin();
         let state = state_with(doc_of(&schema, &["teh"]), p.clone());
         assert_eq!(
@@ -783,7 +783,7 @@ mod tests {
 
     #[test]
     fn misspelling_at_finds_the_word_under_a_click_and_ignores_correct_ones() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let doc = doc_of(&schema, &["She recieved the letter"]);
         let sp = speller();
 
@@ -800,7 +800,7 @@ mod tests {
 
     #[test]
     fn misspelling_at_declines_a_code_block() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let code = schema
             .branch(
                 "code_block",
@@ -816,7 +816,7 @@ mod tests {
         // The same check as the first test, but through `EditorState::decorations`
         // — the path the view actually uses. Without a loaded dictionary (there is
         // none in a unit test) the honest answer is nothing at all.
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let (_shared, p) = plugin();
         let state = state_with(doc_of(&schema, &["She recieved the letter"]), p);
         assert!(

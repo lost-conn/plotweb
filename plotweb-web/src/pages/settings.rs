@@ -1114,13 +1114,13 @@ mod tests {
     fn device_rows_say_what_each_device_is_and_runs() {
         let rows = device_rows(
             &[
-                device("d1", "linux", "0.1.0", 6, false),
+                device("d1", "linux", "0.1.0", 7, false),
                 device("legacy:ab", "web", "", 0, true),
             ],
             0,
         );
         assert_eq!(rows[0].title, "Linux app");
-        assert!(rows[0].meta.starts_with("Version 0.1.0 \u{00B7} schema 6"), "{}", rows[0].meta);
+        assert!(rows[0].meta.starts_with("Version 0.1.0 \u{00B7} schema 7"), "{}", rows[0].meta);
         assert!(!rows[0].needs_update);
         assert_eq!(rows[1].title, "Web browser");
         assert!(rows[1].meta.contains("does not report its version"), "{}", rows[1].meta);
@@ -1130,7 +1130,7 @@ mod tests {
 
     #[test]
     fn the_summary_counts_devices_that_need_updating() {
-        let current = device("d1", "web", "0.1.0", 6, false);
+        let current = device("d1", "web", "0.1.0", 7, false);
         // A P3–P6 build (schema 2) needs updating too, though it is not locked out.
         let p3 = device("d2", "web", "0.1.0", 2, false);
         assert_eq!(devices_summary(&[current.clone(), p3]), "1 device needs updating.");
@@ -1144,6 +1144,9 @@ mod tests {
         // the first manuscript only (P9c).
         let p8 = device("d5", "web", "0.1.0", 5, false);
         assert_eq!(devices_summary(&[current.clone(), p8]), "1 device needs updating.");
+        // And a P9c build (schema 6): it cannot open a text in a text preset.
+        let p9c = device("d6", "web", "0.3.0", 6, false);
+        assert_eq!(devices_summary(&[current.clone(), p9c]), "1 device needs updating.");
         let old = device("legacy:ab", "web", "", 0, true);
         assert_eq!(devices_summary(&[current.clone()]), "Every device is on the current version.");
         assert_eq!(devices_summary(&[current, old.clone()]), "1 device needs updating.");

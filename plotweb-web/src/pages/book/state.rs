@@ -71,6 +71,7 @@ pub(super) fn spellchecked_editor(pane: crate::panes_model::PaneId) -> EditorHan
     handle.set_placeholder(CONTAINER_PLACEHOLDER);
     handle.set_placeholder("");
     super::quote_highlight::register(&handle);
+    crate::fonts::follow_text(&handle);
     handle
 }
 

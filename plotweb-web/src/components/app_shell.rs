@@ -166,6 +166,7 @@ pub(crate) const APP_SHELL_CSS: &str = r#"
 html, body {
     height: 100dvh;
     font-family: var(--rinch-font-family);
+    --pw-text-font: var(--rinch-font-family);
     background: var(--rinch-color-body);
     color: var(--rinch-color-text);
     overflow: hidden;
@@ -175,6 +176,7 @@ html, body {
 
 h1, h2, h3, h4, h5, h6, .rinch-title {
     font-family: 'Macondo Swash Caps', cursive;
+    --pw-text-font: 'Macondo Swash Caps', cursive;
 }
 
 /* ── Auth Pages ────────────────────────────────────────── */

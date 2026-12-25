@@ -3155,9 +3155,9 @@ pub(crate) fn project_rescue(doc: &PersistedDoc) -> Option<String> {
 fn replay_rescue(doc: &PersistedDoc) -> Option<(String, bool)> {
     use rinch_editor_collab::CollabSession;
     use rinch_editor_core::serialize::DocNode;
-    use rinch_editor_core::{EditorState, Schema};
+    use rinch_editor_core::EditorState;
 
-    let schema = Rc::new(Schema::starter_kit());
+    let schema = Rc::new(plotweb_text::schema());
     let mut session = CollabSession::from_bytes(&doc.snapshot).ok()?;
     let mut projected = session.projected_doc(&schema).ok()?;
     let mut shows = true;
@@ -4943,7 +4943,7 @@ mod tests {
     /// replayed, not just the base snapshot.
     #[test]
     fn a_rescued_copy_projects_back_to_its_text() {
-        let schema = Rc::new(Schema::starter_kit());
+        let schema = Rc::new(plotweb_text::schema());
         let seed = node_from_json(
             &schema,
             r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"the sentence that reached the server"}]}]}"#,
@@ -5233,7 +5233,7 @@ mod tests {
 
     impl Bodies {
         fn new() -> Self {
-            Bodies { schema: Rc::new(Schema::starter_kit()) }
+            Bodies { schema: Rc::new(plotweb_text::schema()) }
         }
         fn doc(&self, blocks: &str) -> rinch_editor_core::Node {
             node_from_json(&self.schema, &format!(r#"{{"type":"doc","content":[{blocks}]}}"#))
@@ -7355,7 +7355,7 @@ mod tests {
     /// durable `DocNode` shape.
     #[test]
     fn chapter_doc_survives_persist_drop_reload() {
-        let schema = Rc::new(Schema::starter_kit());
+        let schema = Rc::new(plotweb_text::schema());
 
         // Seed content (what start_collaboration_host would snapshot).
         let seed_json = r#"{"type":"doc","content":[
