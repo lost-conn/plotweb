@@ -8,7 +8,7 @@ FROM rust:1.96-bookworm AS frontend
 
 # lost-conn/rinch, branch `plotweb` (DEPLOY.md, "Follow-up: repin the git deps"). Body documents are yrs from #190 onward, structure documents stay
 # Automerge — see docs/sync-engine-design.md §8b for the split and what it costs.
-ARG RINCH_COMMIT=3e1caf0
+ARG RINCH_COMMIT=d7be593
 ARG RINCH_REPO=https://github.com/lost-conn/rinch.git
 
 RUN apt-get update && apt-get install -y --no-install-recommends git \
