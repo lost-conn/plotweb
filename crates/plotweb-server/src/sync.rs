@@ -845,7 +845,8 @@ pub struct SyncRoundResult {
     pub changed: bool,
     /// Whether it did only bookkeeping (a word goal, or the words written toward one:
     /// [`plotweb_crdt::project::goal`]; what a manuscript's new beta links start from:
-    /// [`plotweb_crdt::project::link_defaults`]). Stored and synced as any change,
+    /// [`plotweb_crdt::project::link_defaults`]; its spellcheck switch:
+    /// [`plotweb_crdt::project::spellcheck`]). Stored and synced as any change,
     /// but no edit of the project: its `updated_at` stays, and no version is recorded.
     pub only_bookkeeping: bool,
 }

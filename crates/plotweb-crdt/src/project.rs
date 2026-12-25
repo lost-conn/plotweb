@@ -25,7 +25,9 @@
 //!                                        str): word count goals, [`goal`];
 //!                                        link_limit? (integer), link_pinned? (bool):
 //!                                        what a new beta link starts from,
-//!                                        [`link_defaults`] }>
+//!                                        [`link_defaults`];
+//!                                        spellcheck? (bool, `false` = off),
+//!                                        [`spellcheck`] }>
 //!   nodes:       Map<node id, Map {
 //!     title, kind ("manuscript" | "node"), role?, numbered (bool), excluded (bool),
 //!     body? (body document id), loc (Loc JSON — see below),
@@ -2724,6 +2726,7 @@ pub mod card;
 pub mod duplicate;
 pub mod goal;
 pub mod link_defaults;
+pub mod spellcheck;
 pub mod presets;
 
 #[cfg(test)]

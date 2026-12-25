@@ -257,3 +257,17 @@ fn a_draft_takes_what_new_links_start_from() {
     p.change(|p| link_defaults::set(p, "d", &LinkDefaults::default())).unwrap();
     assert_eq!(link_defaults::defaults(&p, "b"), want, "each its own");
 }
+
+#[test]
+fn a_draft_takes_the_spellcheck_switch() {
+    use crate::project::spellcheck;
+    for on in [false, true] {
+        let mut p = salt();
+        p.change(|p| spellcheck::set(p, "b", on)).unwrap();
+        let cp = plan(&p.tree(), "b", "d", fresh_ids()).unwrap();
+        apply(&mut p, |p| duplicate(p, &cp, "Draft", "2026-12-21T09:30:00Z", &BTreeMap::new())).unwrap();
+        assert_eq!(spellcheck::on(&p, "d"), on);
+        p.change(|p| spellcheck::set(p, "d", !on)).unwrap();
+        assert_eq!(spellcheck::on(&p, "b"), on, "each its own");
+    }
+}

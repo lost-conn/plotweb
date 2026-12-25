@@ -635,3 +635,39 @@ async fn new_links_defaults_sync_change_no_link_and_are_no_edit_of_the_book() {
     })
     .await;
 }
+
+// ── A manuscript's spellcheck switch ─────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spellcheck_switch_syncs_and_is_no_edit_of_the_book() {
+    use plotweb_crdt::project::spellcheck;
+    use plotweb_server::checkpoint::{self, Trigger};
+
+    let (mut app, book, _, _) = project_book().await;
+    let url = format!("/api/books/{book}/beta-links");
+    let r = app.post(&url, &json!({ "reader_name": "Ada", "max_chapter_index": null })).await;
+    let link = r.json["token"].as_str().expect("a token").to_string();
+    checkpoint::record(app.state(), &book, Trigger::Quiet).await.expect("record");
+    let before = surfaces(&mut app, &book, &link).await;
+    let edited = app.get(&format!("/api/books/{book}")).await.json["updated_at"].clone();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    for on in [false, true] {
+        let mut a = fetch(&mut app, &book).await;
+        a.change(|p| spellcheck::set(p, &book, on)).unwrap();
+        assert_eq!(push(&mut app, &book, &mut a).await.0, StatusCode::OK);
+        assert_eq!(spellcheck::on(&fetch(&mut app, &book).await, &book), on);
+    }
+
+    assert_eq!(app.get(&format!("/api/books/{book}")).await.json["updated_at"], edited);
+    assert_eq!(surfaces(&mut app, &book, &link).await, before);
+    let r = checkpoint::record(app.state(), &book, Trigger::Quiet).await.expect("record");
+    assert_eq!(r, None, "no new version");
+
+    assert_refused(&mut app, &book, "spellcheck", |p| {
+        let (_, all) = p.doc().get(ROOT, "manuscripts").unwrap().unwrap();
+        let (_, obj) = p.doc().get(&all, book.as_str()).unwrap().unwrap();
+        p.doc_mut().put(&obj, "spellcheck", "off").unwrap();
+    })
+    .await;
+}

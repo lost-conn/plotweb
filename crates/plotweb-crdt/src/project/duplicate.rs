@@ -230,6 +230,8 @@ pub fn duplicate(
     // And what its new beta links start from (the links themselves stay with the source).
     super::link_defaults::set(p, plan.root.as_str(), &super::link_defaults::defaults(p, plan.source.as_str()))?;
 
+    super::spellcheck::set(p, plan.root.as_str(), super::spellcheck::on(p, plan.source.as_str()))?;
+
     for id in &plan.nodes {
         let record = tree.record(id.as_str()).ok_or_else(|| NativeError::Refused(SOURCE_MOVED.to_string()))?;
         let parent = tree.parent(id.as_str()).ok_or_else(|| NativeError::Refused(SOURCE_MOVED.to_string()))?;
