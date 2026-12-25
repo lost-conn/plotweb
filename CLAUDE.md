@@ -285,7 +285,11 @@ the toolbar, the last two in every pane at once. A collapsed one leaves a handle
 it, or Tab, brings the bar up **over** the text, which does not move; a press, a finger's too, expands it for good.
 Whatever goes into a header or a toolbar goes into the node given to `bars::slot`, at any height; if it opens something
 drawn outside its bar, `bars::in_use` must say so, or the bar goes from under it. A new way of changing a bar's room goes
-through `keep_the_place` (one column; `columns` keeps its own). `editor_writing` is only for a phone's stops.
+through `keep_the_place` (one column; `columns` keeps its own), the feedback rail's too
+(`panes::editor::show_feedback`, the one way to open or close it). `editor_writing` is only for a phone's stops.
+**Round the text** (`panes/editor.rs`): the rail runs from the toolbar to the bottom of the pane; the footer and the child
+list are the text's (`.editor-text`), outside `.editor-scroll`. The rail's button is at the right end of the manuscript
+editor's toolbar, where there is feedback, and in the header while no toolbar is drawn at all (`toolbar_drawn`).
 
 **A formatting button never takes the keyboard**: `data-nofocus` on `.toolbar` covers every button in it, and a press gives the keyboard to its own pane's text if that did not have it (`editor_utils::type_on`), except from a button reached by Tab, which keeps the focus. A mark pressed with nothing selected changes no document, so it schedules no save. Each button's tooltip is its own `title` (never a CSS box, which the
 toolbar's scroll clips) beside a chordless `aria-label`, and shows a chord only where the keymap has

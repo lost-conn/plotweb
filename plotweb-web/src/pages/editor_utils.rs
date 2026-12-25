@@ -482,6 +482,11 @@ pub const EDITOR_CSS: &str = r#"
     overflow-y: hidden;
 }
 
+/* The scene's toolbar and, at its right end, what does not scroll or wrap with it. */
+.toolbar-row { display: flex; align-items: center; }
+.toolbar-row > .toolbar { flex: 1; min-width: 0; }
+.feedback-button { flex: none; display: flex; padding: 0 6px; }
+
 .toolbar-separator {
     width: 1px;
     height: 20px;
@@ -817,7 +822,7 @@ pub fn toolbar_button(icon: TablerIcon, name: &str, key: &str, on_click: impl Fn
 /// Drawn as an `ActionIcon` is, but one element for good: with a reactive `variant` the
 /// component is drawn again as a fresh button whenever it lights up, and a button used from
 /// the keyboard took the keyboard with it as it went.
-fn fmt_button(
+pub(super) fn fmt_button(
     __scope: &mut RenderScope,
     icon: TablerIcon,
     name: &'static str,

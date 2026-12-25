@@ -112,6 +112,23 @@ pub(in crate::pages::book) fn show_feedback(state: BookState, pane: PaneState, o
     }
 }
 
+/// Whether `pane`'s formatting toolbar is there at all, collapsed or not.
+fn toolbar_drawn(state: BookState, pane: PaneState) -> bool {
+    !state.read_only.get() && !crate::local_store::no_text(pane.id)
+}
+
+fn feedback_button(__scope: &mut RenderScope, state: BookState, pane: PaneState) -> NodeHandle {
+    let rail = pane.tools.show_feedback_sidebar;
+    let press = move || show_feedback(state, pane, !untracked(|| rail.get()));
+    rsx! {
+        // As the toolbar's buttons, it leaves the keyboard in the text; but with a finger the
+        // soft keyboard goes, which would stand over the sheet.
+        div { class: "feedback-button", data-nofocus: {if crate::platform::touch_first() { "false" } else { "true" }},
+            {editor_utils::fmt_button(__scope, TablerIcon::MessageCircle, "Feedback", "", press, rail)}
+        }
+    }
+}
+
 /// What in `of` has the keyboard, if anything has.
 fn keyboard_within(of: &NodeHandle) -> Option<NodeHandle> {
     let holder = of.active_element()?;
@@ -290,19 +307,23 @@ where
                     }
                 }
             }
-            if !current_chapter_feedback().is_empty() {
-                ActionIcon {
-                    variant: {move || if show_feedback_sidebar.get() { "filled".to_string() } else { "subtle".to_string() }},
-                    size: "sm",
-                    aria_label: "Feedback",
-                    onclick: move || show_feedback(state, pane, !show_feedback_sidebar.get()),
-                    {render_tabler_icon(__scope, TablerIcon::MessageCircle, TablerIconStyle::Outline)}
-                }
+            // Beside the text's own tools, unless there are none to stand beside.
+            if !toolbar_drawn(state, pane) && !current_chapter_feedback().is_empty() {
+                {feedback_button(__scope, state, pane)}
             }
         }
     };
     let header = bars::slot(__scope, state, store, pane, Bar::Header, || "", header);
     let toolbar = editor_utils::editor_toolbar(__scope, chapter_handle.get(), book_id.clone(), schedule_chapter_autosave);
+    let toolbar = rsx! {
+        div { class: "toolbar-row",
+            {toolbar}
+            // Outside `.toolbar`, which scrolls sideways or wraps: always in sight, over the rail.
+            if toolbar_drawn(state, pane) && !current_chapter_feedback().is_empty() {
+                {feedback_button(__scope, state, pane)}
+            }
+        }
+    };
     let toolbar_style = move || super::super::surface::toolbar_style(pane.id);
     let toolbar = bars::slot(__scope, state, store, pane, Bar::Toolbar, toolbar_style, toolbar);
 
@@ -497,7 +518,7 @@ where
                 // Feedback rail — mounted only when this chapter has feedback
                 // (task 3). A chapter with none used to hold 300px open just to
                 // say so; the prose column gets that width back instead. The
-                // toggle (topbar icon above) and the unresolved-count badge
+                // toggle (`feedback_button`) and the unresolved-count badge
                 // only appear in the same condition, so there's nothing to
                 // "open" when the rail isn't mounted.
                 if !current_chapter_feedback().is_empty() {

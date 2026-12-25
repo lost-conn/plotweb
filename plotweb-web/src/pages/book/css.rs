@@ -2914,6 +2914,8 @@ pub(super) const STAGE_CSS: &str = r#"
 .pane.is-beside.off > .pane-body { opacity: .82; }
 /* Kept, not taken away: the prose does not move when its pane is focused. */
 .pane.is-beside.off .toolbar-slot:not(.is-up) > .bar { visibility: hidden; }
+/* That there is feedback is still said, and one press opens it. */
+.pane.is-beside.off .feedback-button { visibility: visible; }
 /* In a column too narrow for it in one row: two, rather than tools out of reach. */
 .pane.is-narrow .toolbar { flex-wrap: wrap; overflow: visible; }
 

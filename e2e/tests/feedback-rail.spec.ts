@@ -2,6 +2,7 @@ import { test, expect, Locator, Page } from "@playwright/test";
 import {
   createBetaLink,
   createBook,
+  feedbackButton,
   importChapters,
   openBetaReadersPane,
   openChapter,
@@ -150,6 +151,70 @@ test("the rail goes to the bottom, the footer is under the text only", async ({ 
     }
     await shot(page, `rail-open-${width}`);
   }
+});
+
+test("its button is at the right end of the toolbar, in sight however narrow, and only with feedback", async ({ page }) => {
+  await commentedScene(page);
+  const toolbar = layout(page).locator(".toolbar-slot > .bar");
+  await expect(toolbar.getByRole("button", { name: "Feedback" })).toBeVisible();
+  await expect(feedbackButton(page)).toHaveCount(1);
+  for (const width of [1440, 820, 600, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(async () => {
+      const [b, t, bar] = [
+        (await feedbackButton(page).boundingBox())!,
+        (await toolbar.locator(".toolbar").boundingBox())!,
+        (await toolbar.boundingBox())!,
+      ];
+      expect(bar.x + bar.width, `${width}`).toBeLessThanOrEqual(width);
+      expect(b.x, `${width}`).toBeGreaterThanOrEqual(t.x + t.width - 1);
+      expect(b.x + b.width, `${width}`).toBeLessThanOrEqual(bar.x + bar.width);
+    }).toPass({ timeout: 5000 });
+    await shot(page, `toolbar-${width}`);
+  }
+  // On a phone it opens the sheet.
+  await feedbackButton(page).click();
+  await expect(rail(page)).toHaveCSS("position", "fixed");
+  await expect(rail(page)).toBeVisible();
+  await shot(page, "rail-phone");
+  await close(page).click();
+  await expect(rail(page)).toBeHidden();
+
+  // Pressed, it leaves the caret in the text.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await surface(page).locator("p").nth(1).click();
+  await feedbackButton(page).click();
+  await page.keyboard.type("@@");
+  await expect(surface(page).locator("p").nth(1)).toContainText("@@");
+  // Collapsed, the toolbar brings it up with it.
+  await toolbar.getByRole("button", { name: "Collapse toolbar" }).click();
+  await expect(feedbackButton(page)).toBeHidden();
+  await layout(page).locator(".toolbar-slot .bar-handle").hover();
+  await feedbackButton(page).click();
+  await expect(rail(page)).toBeHidden();
+
+  await openChapter(page, "Quiet");
+  await expect(surface(page)).toContainText("Nobody has said");
+  await expect(feedbackButton(page)).toHaveCount(0);
+});
+
+test("with no toolbar to stand in, the button is in the header", async ({ page }) => {
+  const bookId = await commentedScene(page);
+  await page.route(`**/api/books/${bookId}`, async (route) => {
+    const res = await route.fetch();
+    const book = await res.json();
+    delete book.binder;
+    await route.fulfill({ response: res, json: book });
+  });
+  await page.goto(`/project/${bookId}`);
+  await page.locator("#plain-list .plain-row", { hasText: "Long" }).click();
+  await expect(surface(page)).toContainText("Line 1 of");
+  await expect(layout(page).locator(".toolbar-slot")).toBeHidden();
+  await expect(layout(page).locator(".header-slot").getByRole("button", { name: "Feedback" })).toBeVisible();
+  await openFeedbackSidebar(page);
+  await shot(page, "read-only");
+  await openFeedbackSidebar(page, false);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
 async function shot(page: Page, name: string) {
