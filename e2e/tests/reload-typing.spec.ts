@@ -136,6 +136,13 @@ test("typing into a long chapter just opened here survives a reload at once", as
   const lost: string[] = [];
   for (let i = 0; i < count; i++) {
     await openChapter(page, title(i));
+    // The editor takes no keys before its text is in. Seen on the next frame, not by
+    // polling: the document is still being stored then, which is what this is about.
+    await page.waitForFunction(
+      (surface) => document.querySelector(surface)?.textContent?.includes("P124 "),
+      CHAPTER,
+      { polling: "raf" },
+    );
     await page.locator(CHAPTER).click();
     // Goes in the very task that sees the last letter in the editor.
     await page.evaluate((surface) => {
