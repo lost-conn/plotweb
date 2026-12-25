@@ -346,11 +346,11 @@ pub(super) fn key((bar, pane): Place) -> String {
 // ── The place in the text ────────────────────────────────────────────────────
 
 /// How long the panes may take to be drawn at their new size.
-const DRAWN_MS: u32 = 80;
+pub(super) const DRAWN_MS: u32 = 80;
 
 /// Do `change`, which gives the text more room or less, and show the same text again in every
 /// pane. A scene in columns sees to itself (`columns`), as for any other change of size.
-fn keep_the_place(state: BookState, change: impl FnOnce()) {
+pub(super) fn keep_the_place(state: BookState, change: impl FnOnce()) {
     let kept: Vec<Kept> = untracked(|| state.all_panes().into_iter().filter_map(Kept::of).collect());
     change();
     kept.iter().for_each(Kept::put_back);

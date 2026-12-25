@@ -4,6 +4,7 @@
 //! feedback cards (`super::super::feedback`) that jump into this pane.
 
 use rinch::prelude::*;
+use rinch_core::untracked;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 
 use crate::pages::editor_utils;
@@ -95,6 +96,33 @@ fn spell_menu_style(menu: &Option<SpellMenu>) -> String {
         (menu.y - height).max(8.0)
     };
     format!("left: {left}px; top: {top}px; width: {WIDTH}px;")
+}
+
+/// Open or close `pane`'s feedback rail: its room is the text's, which stays where it was.
+pub(in crate::pages::book) fn show_feedback(state: BookState, pane: PaneState, open: bool) {
+    let rail = pane.tools.show_feedback_sidebar;
+    if untracked(|| rail.get()) == open {
+        return;
+    }
+    // Not left in a rail that is gone.
+    let had = if open { None } else { pane.find(".editor-feedback-sidebar").and_then(|r| keyboard_within(&r)) };
+    bars::keep_the_place(state, || rail.set(open));
+    if had.is_some() {
+        super::super::stage::keyboard_to(state, pane.id, true);
+    }
+}
+
+/// What in `of` has the keyboard, if anything has.
+fn keyboard_within(of: &NodeHandle) -> Option<NodeHandle> {
+    let holder = of.active_element()?;
+    let mut at = Some(holder.clone());
+    while let Some(node) = at {
+        if node.node_id() == of.node_id() {
+            return Some(holder);
+        }
+        at = node.parent_node();
+    }
+    None
 }
 
 /// Render the Editor pane (CSS toggle, always in DOM — preserves undo history).
@@ -266,7 +294,8 @@ where
                 ActionIcon {
                     variant: {move || if show_feedback_sidebar.get() { "filled".to_string() } else { "subtle".to_string() }},
                     size: "sm",
-                    onclick: move || show_feedback_sidebar.update(|v| *v = !*v),
+                    aria_label: "Feedback",
+                    onclick: move || show_feedback(state, pane, !show_feedback_sidebar.get()),
                     {render_tabler_icon(__scope, TablerIcon::MessageCircle, TablerIconStyle::Outline)}
                 }
             }
@@ -390,7 +419,7 @@ where
                 if !current_chapter_feedback().is_empty() {
                     div {
                         class: {move || if show_feedback_sidebar.get() { "editor-feedback-backdrop open" } else { "editor-feedback-backdrop" }},
-                        onclick: move || show_feedback_sidebar.set(false),
+                        onclick: move || show_feedback(state, pane, false),
                     }
                 }
 
@@ -412,11 +441,14 @@ where
                                     {move || format!("{} unresolved", current_chapter_feedback().iter().filter(|f| !f.resolved).count())}
                                 }
                             }
-                            ActionIcon {
-                                variant: "subtle",
-                                size: "xs",
-                                onclick: move || show_feedback_sidebar.set(false),
-                                {render_tabler_icon(__scope, TablerIcon::X, TablerIconStyle::Outline)}
+                            span { class: "feedback-close", data-nofocus: "true",
+                                ActionIcon {
+                                    variant: "subtle",
+                                    size: "xs",
+                                    aria_label: "Close feedback",
+                                    onclick: move || show_feedback(state, pane, false),
+                                    {render_tabler_icon(__scope, TablerIcon::X, TablerIconStyle::Outline)}
+                                }
                             }
                         }
                         div { class: "editor-feedback-list",

@@ -454,17 +454,17 @@ export async function seedLongChapter(
 }
 
 /**
- * Open the in-editor feedback sidebar. The toggle (a MessageCircle ActionIcon in
- * the editor topbar) only renders once the book has at least one feedback item,
- * so a chapter/editor must already be open and feedback must exist. Clicking it
- * flips `.editor-feedback-sidebar` from `.hidden` to `.visible`.
+ * Open the feedback rail beside the open chapter (`open`: false closes it) by its button,
+ * which is there only once the chapter has feedback.
  */
-export async function openFeedbackSidebar(page: Page) {
-  // The editor topbar has two ActionIcons: back-arrow (first) and the feedback
-  // toggle (last, only present when feedback exists).
-  await page.locator(".editor-topbar .rinch-action-icon").last().click();
-  await expect(page.locator(".editor-feedback-sidebar.visible")).toBeVisible();
+export async function openFeedbackSidebar(page: Page, open = true) {
+  await feedbackButton(page).click();
+  const rail = page.locator(".editor-feedback-sidebar");
+  await (open ? expect(rail).toBeVisible() : expect(rail).toBeHidden());
 }
+
+/** The button of the feedback rail, in the scene editor. */
+export const feedbackButton = (page: Page) => page.locator(".editor-layout").getByRole("button", { name: "Feedback", exact: true });
 
 /**
  * Open a chapter in the editor from its binder row; waits until it's ready.

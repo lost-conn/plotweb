@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { binderReady, createBetaLink, openSheet } from "./helpers";
+import { binderReady, createBetaLink, feedbackButton, openSheet } from "./helpers";
 import { row, setLevels, showSettings } from "./binder-helpers";
 import { BOOK, asReader, comment, contents, novel, openContents, openPage, pieces, select } from "./reader-helpers";
 
@@ -130,9 +130,9 @@ test("a beta reader comments on a scene inside a chapter, and keeps their place 
     await page.goto(`/project/${bookId}`);
     await row(page, "Dusk").locator(".brow").click({ timeout: 30_000 });
     await expect(page.locator(".editor-title-input input")).toHaveValue("Dusk");
-    await page.locator(".editor-topbar .rinch-action-icon").last().click();
-    await expect(page.locator(".editor-feedback-sidebar.visible")).toContainText("Where is it?");
-    await expect(page.locator(".editor-feedback-sidebar.visible")).not.toContainText("Nice turn.");
+    await feedbackButton(page).click();
+    await expect(page.locator(".editor-feedback-sidebar")).toContainText("Where is it?");
+    await expect(page.locator(".editor-feedback-sidebar")).not.toContainText("Nice turn.");
 
     // The place they left is kept by section: the one at the top of the screen and how far
     // into it they are. Where the lines fall, that is the end of the chapter's own text or

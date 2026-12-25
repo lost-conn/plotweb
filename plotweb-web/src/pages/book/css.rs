@@ -1853,8 +1853,6 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
         border-top: 1px solid var(--rinch-color-border);
         border-left: none;
     }
-    .editor-feedback-sidebar.hidden { display: none !important; }
-    .editor-feedback-sidebar.visible { display: flex !important; }
     .editor-feedback-backdrop.open {
         display: block;
         position: fixed; top: 0; left: 0; right: 0; bottom: 0;
@@ -1938,6 +1936,7 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     flex-direction: column;
     overflow: hidden;
 }
+.editor-feedback-sidebar.hidden { display: none; }
 
 .editor-feedback-header {
     padding: 10px 14px;

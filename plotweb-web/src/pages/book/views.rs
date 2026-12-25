@@ -120,8 +120,7 @@ fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, sel
     let here = state.here();
     // Already viewing this chapter: just scroll. (One pane; beside others it is found below.)
     if here.scene().as_deref() == Some(chapter_id) {
-        panes::editor::scroll_to_text_in_editor(here, selected_text, context_block);
-        state.show_feedback_sidebar.set(true);
+        open_rail_at(state, here, quote);
         return;
     }
     // Otherwise switch chapter and scroll after load — an exit from whatever was open
@@ -131,9 +130,33 @@ fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, sel
     let shown = state.layout.with(|l| l.find(&view)).and_then(|id| state.pane(id));
     let opened_in = super::stage::place(state, store, &view, super::stage::How::pressed_beside());
     let Some(pane) = shown.or(opened_in) else { return };
+    if shown.is_some() {
+        panes::chapters::do_switch_chapter_inner(state, store, pane, chapter_id, None);
+        open_rail_at(state, pane, quote);
+        return;
+    }
     state.pending_feedback_scroll.set(Some(quote));
     pane.tools.show_feedback_sidebar.set(true);
     panes::chapters::do_switch_chapter_inner(state, store, pane, chapter_id, Some(state.pending_feedback_scroll));
+}
+
+/// The rail of `pane`, which shows the scene already, and `quote` in its text: once the text
+/// is laid out beside a rail that was closed, which would take the words out of sight again.
+fn open_rail_at(state: BookState, pane: PaneState, quote: (String, String)) {
+    let closed = !untracked(|| pane.tools.show_feedback_sidebar.get());
+    panes::editor::show_feedback(state, pane, true);
+    let scene = pane.scene();
+    let scroll = move || panes::editor::scroll_to_text_in_editor(pane, &quote.0, &quote.1);
+    if !closed {
+        return scroll();
+    }
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(super::bars::DRAWN_MS, move || {
+            if state.live() && untracked(|| pane.scene()) == scene {
+                scroll();
+            }
+        })
+    });
 }
 
 /// Whether the server did it; if not, that and why is said over the page.
