@@ -23,6 +23,13 @@ pub struct FontInfo {
 thread_local! {
     static FONT_CATALOG: Signal<Vec<FontInfo>> =
         rinch_core::reactive::unowned(|| Signal::new(Vec::new()));
+    /// The list was asked for and did not come.
+    static CATALOG_FAILED: Signal<bool> = rinch_core::reactive::unowned(|| Signal::new(false));
+}
+
+/// Whether the catalog could not be fetched, so that there is nothing to wait for.
+pub fn catalog_failed() -> bool {
+    CATALOG_FAILED.with(|s| *s).get()
 }
 
 pub fn font_catalog() -> Signal<Vec<FontInfo>> {
@@ -37,6 +44,7 @@ pub fn fetch_font_catalog() {
         return;
     }
     crate::api::get::<Vec<FontInfo>>("/api/fonts", move |result| {
+        CATALOG_FAILED.with(|s| *s).set(result.is_err());
         if let Ok(fonts) = result {
             catalog.set(fonts);
         }
@@ -151,6 +159,8 @@ pub fn load_fonts(all: &[FontSettings]) {
     if let Ok(link) = document.create_element("link") {
         link.set_attribute("rel", "stylesheet").ok();
         link.set_attribute("href", &url).ok();
+        // With CORS, or the service worker could not keep it for offline (sw.js).
+        link.set_attribute("crossorigin", "anonymous").ok();
         link.set_attribute("data-book-fonts", "").ok();
         if let Some(head) = document.head() {
             head.append_child(&link).ok();

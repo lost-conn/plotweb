@@ -42,7 +42,7 @@
     <!-- Playwrite and Macondo set the book; Source Sans 3 is the application chrome
          (see --pw-font-ui). The Typography panel restyles book content only, so the
          chrome face is not user-configurable and has to stay legible at 11px. -->
-    <link href="https://fonts.googleapis.com/css2?family=Playwrite+DE+Grund:wght@100..400&family=Macondo+Swash+Caps&family=Source+Sans+3:wght@400;500;600&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Playwrite+DE+Grund:wght@100..400&family=Macondo+Swash+Caps&family=Source+Sans+3:wght@400;500;600&display=swap" rel="stylesheet" crossorigin="anonymous">
     <link data-trunk rel="rust" data-wasm-opt="z" />
     <link data-trunk rel="copy-file" href="favicon.png" />
     <link data-trunk rel="copy-file" href="manifest.webmanifest" />
@@ -55,7 +55,7 @@
 </head>
 <body>
     <div id="loading">
-        <img src="assets/logo.png" alt="PlotWeb" style="width: 64px; height: 64px; margin-bottom: 16px;" />
+        <img src="/assets/logo.png" alt="PlotWeb" style="width: 64px; height: 64px; margin-bottom: 16px;" />
         <h1>PlotWeb</h1>
         <p>Loading...</p>
     </div>
@@ -75,11 +75,26 @@
         }, 10000);
     </script>
     <script>
-        // Register the service worker for PWA installability + offline app shell.
+        // The service worker keeps the app on the device, to open with no server (sw.js).
+        // It is told which build this tab runs, so as not to drop it, and asked to look for
+        // a newer one when the tab opens, comes back online or is returned to after an hour.
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('/sw.js').catch((err) => {
+                const link = document.querySelector('link[rel="modulepreload"]');
+                const loaded = link ? new URL(link.href).pathname : '';
+                let told = 0;
+                const tell = () => {
+                    navigator.serviceWorker.ready.then((worker) => {
+                        told = Date.now();
+                        worker.active.postMessage({ loaded });
+                    });
+                };
+                navigator.serviceWorker.register('/sw.js').then(tell).catch((err) => {
                     console.warn('Service worker registration failed:', err);
+                });
+                window.addEventListener('online', tell);
+                document.addEventListener('visibilitychange', () => {
+                    if (!document.hidden && Date.now() - told > 3600000) tell();
                 });
             });
         }
