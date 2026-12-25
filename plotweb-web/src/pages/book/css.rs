@@ -2028,6 +2028,7 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     color: var(--rinch-color-text);
     margin-bottom: 4px;
     word-break: break-word;
+    white-space: pre-wrap;
 }
 
 .feedback-replies {
@@ -2039,6 +2040,8 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 .feedback-reply {
     padding: 2px 0;
     font-size: 12px;
+    word-break: break-word;
+    white-space: pre-wrap;
 }
 
 .feedback-reply-author {

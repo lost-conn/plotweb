@@ -9,6 +9,7 @@ use plotweb_common::{BetaFeedback, Chapter};
 
 use super::panes::editor::scroll_to_text_in_editor;
 use super::state::PaneState;
+use crate::pages::reply_field::reply_field;
 
 /// Render a feedback card in the editor sidebar.
 pub(super) fn editor_feedback_item<AR, RF, DF, ARO, RFO, DFO>(
@@ -30,14 +31,9 @@ where
     DFO: Fn() + 'static,
 {
     let _fb_id = fb.id.clone();
-    let fb_id3 = fb.id.clone();
     let fb_id4 = fb.id.clone();
     let fb_id5 = fb.id.clone();
-    let fb_id_enter = fb.id.clone();
-    let fb_id_value = std::rc::Rc::new(fb.id.clone());
-    let fb_id_input = fb.id.clone();
     let class = if fb.resolved { "feedback-card resolved" } else { "feedback-card" };
-    let reply_input_id = format!("author-reply-{}", fb.id);
 
     let reader_line = fb.reader_name.clone();
     let from_agent = fb.is_agent();
@@ -52,28 +48,15 @@ where
         book_reply_item(__scope, r.author_type.clone(), r.author_name.clone(), r.content.clone())
     }).collect();
 
-    let reply_submit_id = __scope.register_handler(author_reply(fb_id_enter));
-    let reply_box = rsx! {
-        div { class: "feedback-reply-input",
-            textarea {
-                id: reply_input_id,
-                placeholder: "Reply...",
-                rows: "1",
-                value: {
-                    let k = fb_id_value.clone();
-                    move || reply_drafts.get().get(k.as_str()).cloned().unwrap_or_default()
-                },
-                oninput: move |v: String| {
-                    let key = fb_id_input.clone();
-                    reply_drafts.update(|m| { m.insert(key, v); });
-                },
-            }
-            ActionIcon { variant: "subtle", size: "xs", onclick: author_reply(fb_id3),
-                {render_tabler_icon(__scope, TablerIcon::Send, TablerIconStyle::Outline)}
-            }
-        }
-    };
-    reply_box.set_attribute("data-onsubmit", &reply_submit_id.0.to_string());
+    let reply_id = Signal::new(fb.id.clone());
+    let reply_box = reply_field(
+        __scope,
+        format!("author-reply-{}", fb.id),
+        move || reply_id.with(|id| reply_drafts.with(|d| d.get(id).cloned())).unwrap_or_default(),
+        move |v| reply_drafts.update(|m| { m.insert(reply_id.get(), v); }),
+        || false,
+        move || author_reply(reply_id.get())(),
+    );
 
     rsx! {
         div {
@@ -138,11 +121,6 @@ where
     let _fb_id = fb.id.clone();
     let fb_id2 = fb.id.clone();
     let fb_id3 = fb.id.clone();
-    let fb_id4 = fb.id.clone();
-    let fb_id5 = fb.id.clone();
-    let fb_id_enter = fb.id.clone();
-    let fb_id_value = std::rc::Rc::new(fb.id.clone());
-    let fb_id_input = fb.id.clone();
     let class = if fb.resolved { "feedback-card resolved" } else { "feedback-card" };
     let fb_reader = fb.reader_name.clone();
     let from_agent = fb.is_agent();
@@ -158,31 +136,15 @@ where
         book_reply_item(__scope, r.author_type.clone(), r.author_name.clone(), r.content.clone())
     }).collect();
 
-    let reply_submit_id = __scope.register_handler(author_reply(fb_id_enter));
-    let reply_box = rsx! {
-        div { class: "feedback-reply-input",
-            textarea {
-                id: {format!("author-reply-{}", fb_id4)},
-                placeholder: "Reply...",
-                rows: "1",
-                value: {
-                    let k = fb_id_value.clone();
-                    move || reply_drafts.get().get(k.as_str()).cloned().unwrap_or_default()
-                },
-                oninput: move |v: String| {
-                    let key = fb_id_input.clone();
-                    reply_drafts.update(|m| { m.insert(key, v); });
-                },
-            }
-            ActionIcon {
-                variant: "subtle",
-                size: "xs",
-                onclick: author_reply(fb_id5),
-                {render_tabler_icon(__scope, TablerIcon::Send, TablerIconStyle::Outline)}
-            }
-        }
-    };
-    reply_box.set_attribute("data-onsubmit", &reply_submit_id.0.to_string());
+    let reply_id = Signal::new(fb.id.clone());
+    let reply_box = reply_field(
+        __scope,
+        format!("author-reply-{}", fb.id),
+        move || reply_id.with(|id| reply_drafts.with(|d| d.get(id).cloned())).unwrap_or_default(),
+        move |v| reply_drafts.update(|m| { m.insert(reply_id.get(), v); }),
+        || false,
+        move || author_reply(reply_id.get())(),
+    );
 
     rsx! {
         Paper {

@@ -22,12 +22,13 @@ use plotweb_common::{
     BetaFeedback, BetaFeedbackReply, CreateBetaReplyRequest, ReaderPage, markdown::decode_entities,
 };
 use rinch::prelude::*;
-use rinch_core::{Effect, reactive::unowned};
+use rinch_core::reactive::unowned;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 
 use crate::api;
 use crate::pages::quote_match::find_quote;
 use crate::pages::reader::beta_error_text;
+use crate::pages::reply_field::reply_field;
 
 /// Up to this wide a window the sidebar is a sheet from the bottom (the same number is in
 /// [`CSS`]): beside the text it would leave less than one page's width, so the text would be
@@ -383,44 +384,22 @@ fn card(
                     }
                 }
             }
-            {reply_field(__scope, notes, id)}
+            {answer(__scope, notes, id)}
         }
     }
 }
 
-fn reply_field(__scope: &mut RenderScope, notes: Notes, id: Signal<String>) -> NodeHandle {
+fn answer(__scope: &mut RenderScope, notes: Notes, id: Signal<String>) -> NodeHandle {
     let sending = move || id.with(|id| notes.replies.with(|r| r.is_sending(id)));
     let why = move || id.with(|id| notes.replies.with(|r| r.why(id)));
-    let send = move || notes.send(&id.get());
-    let submit = __scope.register_handler(send);
-    let field = rsx! {
-        div { class: "feedback-reply-input",
-            textarea {
-                placeholder: "Reply...",
-                aria-label: "Reply",
-                rows: "1",
-                value: {move || id.with(|id| notes.replies.with(|r| r.text(id)))},
-                oninput: move |v: String| notes.replies.update(|r| r.type_in(&id.get(), v)),
-            }
-            ActionIcon {
-                variant: "subtle",
-                size: "xs",
-                aria_label: "Send",
-                onclick: send,
-                {render_tabler_icon(__scope, TablerIcon::Send, TablerIconStyle::Outline)}
-            }
-        }
-    };
-    field.set_attribute("data-onsubmit", &submit.0.to_string());
-    if let Some(text) = field.query_selector("textarea") {
-        let _ = Effect::new(move || {
-            if sending() {
-                text.set_attribute("readonly", "");
-            } else {
-                text.remove_attribute("readonly");
-            }
-        });
-    }
+    let field = reply_field(
+        __scope,
+        format!("reader-reply-{}", id.get()),
+        move || id.with(|id| notes.replies.with(|r| r.text(id))),
+        move |text| notes.replies.update(|r| r.type_in(&id.get(), text)),
+        sending,
+        move || notes.send(&id.get()),
+    );
     rsx! {
         div { class: "reader-fb-answer",
             {field}
@@ -646,7 +625,7 @@ pub const CSS: &str = r#"
     font-style: italic;
     overflow-wrap: anywhere;
 }
-.reader-fb-comment, .reader-fb-reply { overflow-wrap: anywhere; }
+.reader-fb-comment, .reader-fb-reply { overflow-wrap: anywhere; white-space: pre-wrap; }
 .reader-fb-aside { margin-top: var(--pw-space-2xs); font-size: var(--pw-text-xs); color: var(--rinch-color-dimmed); }
 .reader-fb-failed { margin-top: var(--pw-space-2xs); font-size: var(--pw-text-xs); color: var(--rinch-color-red-6); }
 .reader-fb-replies {

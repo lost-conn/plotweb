@@ -13,6 +13,7 @@ use crate::api;
 use crate::fonts;
 use crate::pages::editor_utils;
 use crate::pages::reader_feedback::{self, Fetched, Notes};
+use crate::pages::reply_field;
 use crate::pages::reader_place::{self, Place, Span};
 use crate::router;
 use crate::store::{AppStore, Route};
@@ -328,6 +329,7 @@ const READER_CSS: &str = r#"
     margin-top: var(--pw-space-xs);
 }
 
+.feedback-tooltip-hint { margin-right: auto; white-space: nowrap; align-self: center; font-size: 11px; color: var(--rinch-color-dimmed); }
 .feedback-tooltip-failed {
     margin-top: var(--pw-space-2xs);
     font-size: var(--pw-text-xs);
@@ -2826,6 +2828,7 @@ fn new_feedback_box(
         div {
             class: {move || if visible.get() { "feedback-tooltip visible" } else { "feedback-tooltip" }},
             style: {move || format!("left: {}px; top: {}px;", x.get(), y.get())},
+            onkeydown: move |e: &KeyEventData| reply_field::sends(e) && { submit(); true },
             textarea {
                 placeholder: "Leave your feedback...",
                 id: "feedback-tooltip-textarea",
@@ -2836,6 +2839,9 @@ fn new_feedback_box(
                 div { class: "feedback-tooltip-failed", role: "alert", {move || failed.get().unwrap_or_default()} }
             }
             div { class: "feedback-tooltip-actions",
+                if !comment.with(|c| c.trim().is_empty()) {
+                    span { class: "feedback-tooltip-hint", {reply_field::hint().unwrap_or_default()} }
+                }
                 Button {
                     variant: "subtle",
                     size: "xs",

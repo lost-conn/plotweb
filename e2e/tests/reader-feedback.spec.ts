@@ -186,6 +186,43 @@ test("a half-typed reply is there again after the sidebar closes and the chapter
   }
 });
 
+test("comments and replies keep their lines, and Enter makes one", async ({ page, browser }) => {
+  const { token, long } = await book(page);
+  await leave(page, token, long, "No. 2 is said here.", "First.\n\nSecond.");
+  const { context, reader } = await open(browser, token, DESKTOP);
+  try {
+    await toggle(reader).click();
+    expect(await cards(reader).locator(".reader-fb-comment").innerText()).toBe("First.\n\nSecond.");
+    const one = (await field(cards(reader)).boundingBox())!.height;
+    await field(cards(reader)).click();
+    await reader.keyboard.type("Yes.");
+    await reader.keyboard.press("Enter");
+    await reader.keyboard.type("But why?");
+    await reader.keyboard.press("Enter");
+    await expect(field(cards(reader))).toHaveValue("Yes.\nBut why?\n");
+    expect((await field(cards(reader)).boundingBox())!.height).toBeGreaterThan(one + 20);
+    await expect(cards(reader)).toContainText("Ctrl+Enter to send");
+    await expect(send(cards(reader))).toHaveAttribute("title", "Send (Ctrl+Enter)");
+    await reader.keyboard.press("Control+Enter");
+    await expect(cards(reader).locator(".reader-fb-reply")).toHaveCount(1);
+    expect(await cards(reader).locator(".reader-fb-reply").innerText()).toBe("Alice: Yes.\nBut why?");
+    await expect(cards(reader)).not.toContainText("Ctrl+Enter to send");
+    expect((await field(cards(reader)).boundingBox())!.height).toBe(one);
+
+    // The box for a new comment does the same.
+    await select(reader, "No. 3 is said");
+    await reader.locator("#feedback-tooltip-textarea").click();
+    await reader.keyboard.type("One");
+    await reader.keyboard.press("Enter");
+    await reader.keyboard.type("Two");
+    await reader.keyboard.press("Control+Enter");
+    await expect(cards(reader)).toHaveCount(2);
+    expect(await cards(reader).last().locator(".reader-fb-comment").innerText()).toBe("One\nTwo");
+  } finally {
+    await context.close();
+  }
+});
+
 test("everything on a page of its own, by chapter; back is where they were reading", async ({ page, browser }) => {
   const { bookId, token, long, short } = await book(page);
   await leave(page, token, short, "few words", "Short indeed.");

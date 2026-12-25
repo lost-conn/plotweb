@@ -174,8 +174,8 @@ fn delete_feedback(state: BookState, feedback_id: &str) {
 }
 
 fn author_reply(state: BookState, feedback_id: &str) {
-    let content = state.reply_drafts.get().get(feedback_id).cloned().unwrap_or_default();
-    if content.trim().is_empty() {
+    let content = state.reply_drafts.with(|m| m.get(feedback_id).map(|text| text.trim().to_string())).unwrap_or_default();
+    if content.is_empty() {
         return;
     }
     state.reply_drafts.update(|m| {
@@ -192,9 +192,10 @@ fn author_reply(state: BookState, feedback_id: &str) {
                 return;
             }
             if !done(&result, "The reply was not sent.") {
-                // What was written goes back where it was.
+                // What was written goes back where it was, before what was begun since.
                 state.reply_drafts.update(|m| {
-                    m.entry(id).or_insert(content);
+                    let begun = m.remove(&id).filter(|text| !text.trim().is_empty());
+                    m.insert(id, begun.map_or(content.clone(), |text| format!("{content}\n\n{text}")));
                 });
                 return;
             }
