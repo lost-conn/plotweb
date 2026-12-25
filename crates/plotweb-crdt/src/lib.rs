@@ -49,6 +49,7 @@
 
 pub mod body;
 pub mod book;
+pub mod note_edit;
 /// Phase P: the `project:` document and the legacy adapter. Served by the server for
 /// books flagged with `PLOTWEB_PROJECTS_BOOKS` (P2).
 pub mod project;
@@ -65,6 +66,7 @@ pub use book::{
     roundtrip_book_structure, span_rule_str, BookStructure, BookStructureInput, MoveError,
     NoteEntry,
 };
+pub use note_edit::{edit_note_text, NoteTextEdit, NoteTextEdited, NoteTextRefusal};
 pub use user::{project_user_index, roundtrip_user_index, UserIndexInput};
 
 /// The outcome of round-tripping one document through its canonical projection.

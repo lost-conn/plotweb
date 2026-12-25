@@ -26,6 +26,7 @@ pub mod mcp;
 pub mod mirror;
 pub mod native;
 pub mod note_index;
+pub mod note_text;
 pub mod owners;
 pub mod projects;
 pub mod quarantine;

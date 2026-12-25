@@ -1303,6 +1303,50 @@ pub fn apply_body_content(
     Ok(true)
 }
 
+/// What [`edit_note_body`] wrote.
+pub(crate) struct NoteBodyEdited {
+    /// The body had no document until now.
+    pub created: bool,
+    /// See [`plotweb_crdt::NoteTextEdited::paragraph`].
+    pub paragraph: Option<String>,
+}
+
+/// Make one edit of a note's text ([`plotweb_crdt::edit_note_text`]) on its stored document,
+/// as [`apply_body_content`] does for a whole body: the result continues the same history
+/// and ownership is carried through. The inner `Err` is a refusal: nothing was written. A
+/// copy that cannot be read is [`SyncError::Damaged`]. Blocking; the caller holds the
+/// document's lock.
+pub(crate) fn edit_note_body(
+    crdt_dir: &Path,
+    doc_id: &str,
+    edit: &plotweb_crdt::NoteTextEdit,
+    max_chars: usize,
+) -> Result<Result<NoteBodyEdited, plotweb_crdt::NoteTextRefusal>, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let (existing, manifest) = match crate::stored_body::read(&store, doc_id)? {
+        crate::stored_body::Stored::Absent => (None, None),
+        crate::stored_body::Stored::Whole { bytes, manifest } => (Some(bytes), manifest),
+        crate::stored_body::Stored::Damaged(d) => {
+            return Err(SyncError::Damaged(format!("{doc_id}: {}", d.why)));
+        }
+    };
+    let edited = match plotweb_crdt::edit_note_text(existing.as_deref(), edit, max_chars) {
+        Ok(edited) => edited,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    save_snapshot(
+        &store,
+        doc_id,
+        "note",
+        manifest.as_ref(),
+        &edited.bytes,
+        vec![body_fingerprint(&edited.bytes)],
+        manifest.as_ref().and_then(|m| m.synced_at.clone()),
+    )?;
+    Ok(Ok(NoteBodyEdited { created: existing.is_none(), paragraph: edited.paragraph }))
+}
+
 /// [`apply_body_content`] for a version the author restores from the history, and nothing
 /// else: it may also take the place of a copy that cannot be read (`crate::stored_body`),
 /// which is set aside first; if that fails nothing is written. The caller holds the

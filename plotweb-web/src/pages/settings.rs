@@ -3,7 +3,7 @@
 //! where newer ones are), **Devices** — every device that has synced with the
 //! account and the PlotWeb version it last used (phase P, P0) — and **Agent access**:
 //! personal access tokens an AI assistant uses to read the author's books, organise
-//! notes and leave review comments.
+//! and write in notes and leave review comments.
 //!
 //! The raw token is shown exactly once, straight out of the create response, and
 //! is held only in a component-local signal until the author presses Done. It is
@@ -862,7 +862,7 @@ pub fn settings_page() -> NodeHandle {
                     div { class: "settings-section",
                     h2 { class: "settings-h", "Agent access" }
                     p { class: "settings-lede",
-                        "Access tokens let an AI assistant read your projects, organise your notes and leave review comments. They can never edit your manuscript. Give each assistant its own token, and revoke it when you stop using it."
+                        "Access tokens let an AI assistant read your projects, organise and write in your notes, and leave review comments. An assistant can add to a note or change a passage in it, but not replace the whole note, and it can never edit your manuscript. Give each assistant its own token, and revoke it when you stop using it."
                     }
 
                     if let Some(raw) = revealed.get() {

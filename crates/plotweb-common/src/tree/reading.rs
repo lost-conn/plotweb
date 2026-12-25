@@ -131,6 +131,8 @@ pub enum AgentRefusal {
     Exclusion(String),
     /// A scene card (and a scene's time, its *When*) is the author's plan (P8).
     Card(String),
+    /// The text of an excluded or cut scene: prose, though no reader sees it now.
+    SceneText(String),
 }
 
 impl fmt::Display for AgentRefusal {
@@ -149,6 +151,10 @@ impl fmt::Display for AgentRefusal {
                 f,
                 "only the author decides whether {id} counts as part of the manuscript"
             ),
+            AgentRefusal::SceneText(id) => write!(
+                f,
+                "{id} is a scene or chapter the author has set aside, not a note: its text is the author's"
+            ),
             AgentRefusal::Card(id) => write!(
                 f,
                 "{id} is a scene: its card and its time are the author's plan; suggest a change in a review comment"
@@ -165,6 +171,8 @@ impl std::error::Error for AgentRefusal {}
 /// - rename, write the body of, or move an **included** node (a moved chapter is a
 ///   reordered manuscript, which no tool may do);
 /// - move or create a node so that it **becomes** included (prose by the back door);
+/// - write the body of a node with a **role**, wherever it is: an excluded or cut scene
+///   is prose the author has set aside, not a note;
 /// - toggle `excluded` on anything;
 /// - write a scene card, on any node (P8, decision Q7 (a): read only), or set the facets
 ///   of a node with a role, whose `span`/`relative` are its card's *When*.
@@ -197,10 +205,21 @@ pub fn agent_may(tree: &Tree, edit: AgentEdit<'_>) -> Result<(), AgentRefusal> {
             }
             Ok(())
         }
-        AgentEdit::Rename { node } | AgentEdit::WriteBody { node } => {
+        AgentEdit::Rename { node } => {
             known(node)?;
             if tree.included(node) {
                 return Err(AgentRefusal::Included(node.to_string()));
+            }
+            Ok(())
+        }
+        AgentEdit::WriteBody { node } => {
+            known(node)?;
+            if tree.included(node) {
+                return Err(AgentRefusal::Included(node.to_string()));
+            }
+            // An excluded or cut scene is still the author's prose.
+            if super::cards::has_card(tree, node) {
+                return Err(AgentRefusal::SceneText(node.to_string()));
             }
             Ok(())
         }

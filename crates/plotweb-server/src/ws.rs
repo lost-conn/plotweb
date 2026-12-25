@@ -20,6 +20,14 @@ pub enum WsMessage {
     FeedbackDeleted {
         feedback_id: String,
     },
+    /// The author's agent wrote in a note (`crate::note_text`), so an open page can say so
+    /// and fetch it. Only ever on the author's own channel ([`author_channel`]). `by` is
+    /// the name of the agent's token.
+    NoteWrittenByAgent {
+        note_id: String,
+        title: String,
+        by: String,
+    },
 }
 
 /// The channel only the book's **author** listens on, beside the book's shared one.

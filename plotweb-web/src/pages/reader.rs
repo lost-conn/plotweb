@@ -2068,6 +2068,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                                 popover_feedback_id.set(None);
                             }
                         }
+                        // Never sent to a reader.
+                        crate::ws::WsMessage::NoteWrittenByAgent { .. } => {}
                     }
                 });
                 // Leaving the page closes it.

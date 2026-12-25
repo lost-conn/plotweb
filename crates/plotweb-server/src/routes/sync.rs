@@ -527,7 +527,7 @@ fn unreadable_body(doc_id: &str, e: &SyncError) -> Response {
 /// the canonical copy is the mirror, so writing git from the CRDT would have the
 /// migration pointing both ways at once; those books stay on the shadow-then-reconcile
 /// path, where a difference is reported and resolved with a stated direction.
-fn note_canonical_change(state: &AppState, book_id: &str, doc_id: &str) {
+pub(crate) fn note_canonical_change(state: &AppState, book_id: &str, doc_id: &str) {
     if !state.cutover.is_cut_over(book_id) {
         return;
     }

@@ -345,7 +345,7 @@ fn is_text(n: &DocNode) -> bool {
 /// that carry identical marks (and attrs) into one, concatenating their text, and drop
 /// empty text runs. Two inline sequences with the same per-character text + marks
 /// coalesce to the same form regardless of how the source split them into nodes.
-fn coalesce(node: &DocNode) -> DocNode {
+pub(crate) fn coalesce(node: &DocNode) -> DocNode {
     let mut content: Vec<DocNode> = Vec::with_capacity(node.content.len());
     for child in &node.content {
         let child = coalesce(child);

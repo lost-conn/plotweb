@@ -594,6 +594,15 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 crate::ws::WsMessage::FeedbackDeleted { feedback_id } => {
                     beta_feedback.update(|list| list.retain(|f| f.id != feedback_id));
                 }
+                // Said, and fetched now if a pane has the note open (an open body
+                // otherwise asks every 20 s; a closed one has the sweep).
+                crate::ws::WsMessage::NoteWrittenByAgent { note_id, title, by } => {
+                    let bid = state.bid_signal.get();
+                    let body = crate::local_project::body_name(&bid, &note_id, crate::local_store::BodyKind::Note);
+                    crate::sync::send_now(&bid, &[body]);
+                    let title = if title.trim().is_empty() { "Untitled" } else { title.trim() };
+                    stage::say(state, format!("{by} (AI) wrote in the note \u{201c}{title}\u{201d}"));
+                }
             }
         });
         // Leaving the page closes it (one socket per page opened used to stay open, and
