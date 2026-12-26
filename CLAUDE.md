@@ -304,12 +304,12 @@ finger lifts, so the second tap of a double tap, and the mouse press browsers ma
 that took its place and raise the soft keyboard. `stage::place` and `surface::move_view` say something opened
 (`tap_through::opened`); for 400 ms after that tap, touches and made-up mouse events within 32px of it reach nobody.
 
-**Text presets** (release 1 of 2: read, kept and shown everywhere; **nothing makes one**, no button, shortcut, paste
-or import) — a passage names a preset, and the project's list says how each looks: a font and a size in proportion to
+**Text presets** (shown everywhere since release 1, made and used since release 2) — a passage names a preset, and the project's list says how each looks: a font and a size in proportion to
 the text around it (`small` 0.8, `large` 1.3, `larger` 1.7, `huge` 2.4), each optional. So changing a preset restyles
 every passage in it and changes no text. **Frozen format**, pure rules and states in `plotweb_common::text_preset`: one
 mark `pw_preset {id}` (schema in `plotweb-text`), and one key `preset:{id}` per preset on the project's `meta`, a JSON
-string `{name, font?, size?, order}` (`plotweb_crdt::project::presets`, `set` the only writer), so edits on two devices
+string `{name, font?, size?, order}` (`plotweb_crdt::project::presets`, `set` the only writer, behind `add`, `change`
+of one field, `shift`, `remove`, `put_back`; the list's own rules are `text_preset::list`, pure), so edits on two devices
 all land; `ROOT.schema` stays 1, `PushRefusal::Preset`. Never in `font_settings`. An id with no preset, or a value not
 known, is kept and shown as normal text. The mark is shown as the class `pw-preset-{id}` (the one class `sanitize_html`
 keeps), and each surface has a stylesheet of its own, scoped to it, from `text_preset::css` (every value checked there,
@@ -318,14 +318,24 @@ DOCX from `ExportInput.presets` (no font files); Markdown, MCP, kept-aside passa
 rule that gives text a font sets `--pw-text-font` beside it: what stands in where a preset's font is not there. Only the
 families of presets a shown text names are loaded (`fonts::follow_presets`). Readers are sent only the looks their text
 uses, never a name; a pinned link's are those of the pin (in its copy). History shows an old version in today's presets,
-and a restore leaves the list alone. A book served from `book:` has no list. Pasted or imported HTML makes no mark, so
-text cut and pasted loses it. A 409 rescue keeps the server's list: **carrying list edits is release 2's, before anything
-edits one**. **An older client cannot open a text that has the mark** (`crates/plotweb-server/src/text_marks.rs`, states
+and a restore leaves the list alone. A book served from `book:` has no list. **A 409 rescue carries
+list edits** three-way (`list::carry` through `preset_model::carry`, in `local_book::rescue_from`, so a kept or another
+tab's copy goes the same way): what only this device did is made, name, font and size each on its own; what both changed
+keeps the server's side and is named in the notice. **The list is edited** in the Typography pane's last section
+(`panes/text_presets.rs`, `#text-presets`; states in its header), rows keyed by preset id and read live; a new id is a
+UUID v4, so two projects never share one; deleting one changes no text (its passages show as normal text, the mark
+stays) and Undo there brings the same id back. A book without a binder shows the list and no controls. **Text is put in
+one** from the toolbar of any editor (`pages/book/preset_menu.rs`; the list is drawn outside the toolbar, which clips;
+`bars::in_use` knows it is open) by `plotweb_text::edit::put`, the one rule: the selection, or the next characters typed;
+no transaction where nothing would change. **HTML makes no mark**, imported, foreign or loaded, on the server or here,
+with one exception: a paste into an editor (`plotweb_text::edit::paste`, called by `fonts::TextPresets`) keeps the
+presets of text copied from PlotWeb; one this project has not is normal text here. **An older client cannot open a text that has the mark** (`crates/plotweb-server/src/text_marks.rs`, states
 in its header): a book requires schema 7 while a body it names holds one (read from the bodies, once per write of each,
 only when an older client asks; a list no text uses holds nobody), is asked again under the body's lock, and an older
 client's REST answers have the mark taken out. A push whose mark is no value at all (it would make the text unreadable
-for everybody) is refused, 400. **Release 2, the controls, only once release 1 is live on the server and as the desktop
-download; from then on neither goes back past release 1** (an older server cannot read a marked text: 500 for its book).
+for everybody) is refused, 400. **Neither the server nor the desktop download goes back past release 1** (desktop 0.4.0): an older
+server cannot read a marked text (500 for its book). A release 1 client reads all of the above and edits none of it; its
+409 rescue keeps the server's list.
 
 **Two columns** — the reader shows a **spread** (two pages of text side by side, turned two at a
 time) wherever its viewport has room for two whole pages (`reader_place::spread_width`, the one rule),
