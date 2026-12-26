@@ -1,4 +1,7 @@
+use std::collections::BTreeSet;
+
 use plotweb_common::FontSettings;
+use plotweb_common::text_preset::{Look, Looks};
 use rinch_core::Signal;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +26,13 @@ pub struct FontInfo {
 thread_local! {
     static FONT_CATALOG: Signal<Vec<FontInfo>> =
         rinch_core::reactive::unowned(|| Signal::new(Vec::new()));
+    /// The list was asked for and did not come.
+    static CATALOG_FAILED: Signal<bool> = rinch_core::reactive::unowned(|| Signal::new(false));
+}
+
+/// Whether the catalog could not be fetched, so that there is nothing to wait for.
+pub fn catalog_failed() -> bool {
+    CATALOG_FAILED.with(|s| *s).get()
 }
 
 pub fn font_catalog() -> Signal<Vec<FontInfo>> {
@@ -37,6 +47,7 @@ pub fn fetch_font_catalog() {
         return;
     }
     crate::api::get::<Vec<FontInfo>>("/api/fonts", move |result| {
+        CATALOG_FAILED.with(|s| *s).set(result.is_err());
         if let Ok(fonts) = result {
             catalog.set(fonts);
         }
@@ -151,6 +162,8 @@ pub fn load_fonts(all: &[FontSettings]) {
     if let Ok(link) = document.create_element("link") {
         link.set_attribute("rel", "stylesheet").ok();
         link.set_attribute("href", &url).ok();
+        // With CORS, or the service worker could not keep it for offline (sw.js).
+        link.set_attribute("crossorigin", "anonymous").ok();
         link.set_attribute("data-book-fonts", "").ok();
         if let Some(head) = document.head() {
             head.append_child(&link).ok();
@@ -163,6 +176,102 @@ pub fn load_fonts(all: &[FontSettings]) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_single_font(family: &str) {
     native::ensure(family);
+}
+
+/// Have the fonts of `looks` (text presets) loaded: each family for itself, so that one the
+/// font service does not know keeps no other away, and beside the manuscripts'
+/// ([`load_fonts`]), so that neither takes the other's down. A family is asked for once; one
+/// that does not come (offline) shows in the font of the text around it, and is asked for
+/// again the next time a text that uses it is shown.
+pub fn load_presets<'a>(looks: impl IntoIterator<Item = &'a Look>) {
+    for family in looks.into_iter().filter_map(Look::family) {
+        // Asked for from inside whatever is being drawn, wanted for as long as the app runs.
+        rinch_core::reactive::unowned(|| load_text_font(family));
+    }
+}
+
+thread_local! {
+    /// The presets named by the texts shown since the app started. App lifetime, as above.
+    static NAMED: Signal<BTreeSet<String>> = rinch_core::reactive::unowned(|| Signal::new(BTreeSet::new()));
+}
+
+/// A text that names these presets is shown.
+pub fn text_names(presets: BTreeSet<String>) {
+    // Said again also when nothing is new: a font that did not come is then asked for again.
+    if !presets.is_empty() {
+        NAMED.with(|n| *n).update(|named| named.extend(presets));
+    }
+}
+
+/// Load the fonts of those of a project's presets that the texts shown name; for an effect.
+pub fn follow_presets(project: &Looks) {
+    NAMED.with(|n| *n).with(|named| load_presets(named.iter().filter_map(|id| project.get(id))));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_text_font(family: &str) {
+    native::ensure(family);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_text_font(family: &str) {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::Closure;
+
+    thread_local! {
+        static ASKED: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    }
+    if GLOBAL_FONTS.contains(&family) || !ASKED.with(|a| a.borrow_mut().insert(family.to_string())) {
+        return;
+    }
+    let Some(document) = crate::platform::window().and_then(|w| w.document()) else { return };
+    let (Ok(link), Some(head)) = (document.create_element("link"), document.head()) else { return };
+    link.set_attribute("rel", "stylesheet").ok();
+    link.set_attribute("href", &google_fonts_url(&[family])).ok();
+    // With CORS, or the service worker could not keep it for offline (sw.js).
+    link.set_attribute("crossorigin", "anonymous").ok();
+    link.set_attribute("data-text-font", family).ok();
+    let (gone, failed) = (link.clone(), family.to_string());
+    let failed = Closure::once_into_js(move || {
+        gone.remove();
+        ASKED.with(|a| a.borrow_mut().remove(&failed));
+    });
+    link.add_event_listener_with_callback("error", failed.unchecked_ref()).ok();
+    head.append_child(&link).ok();
+}
+
+/// Watches an editor for the presets its text names: a document put in it, and what others
+/// write into it. (Nothing typed here names one.)
+struct TextPresets;
+
+impl rinch_editor_core::Plugin for TextPresets {
+    fn key(&self) -> rinch_editor_core::PluginKey {
+        rinch_editor_core::PluginKey("plotweb-text-presets")
+    }
+
+    fn init_state(&self, doc: &rinch_editor_core::Node) -> Option<std::rc::Rc<dyn std::any::Any>> {
+        text_names(plotweb_text::presets(doc));
+        None
+    }
+
+    fn apply(
+        &self,
+        tr: &rinch_editor_core::Transaction,
+        old: &rinch_editor_core::EditorState,
+        new_doc: &rinch_editor_core::Node,
+        _prev: Option<&dyn std::any::Any>,
+    ) -> Option<std::rc::Rc<dyn std::any::Any>> {
+        let remote = tr.get_meta_as::<bool>(rinch_editor_collab::ORIGIN_REMOTE).unwrap_or(false);
+        if remote && !old.doc.same_ref(new_doc) {
+            text_names(plotweb_text::presets(new_doc));
+        }
+        None
+    }
+}
+
+/// Have the presets `handle`'s text names known ([`text_names`]). Called as the editor is made.
+pub fn follow_text(handle: &crate::rinch_backend::EditorHandle) {
+    handle.add_plugin(std::rc::Rc::new(TextPresets));
 }
 
 /// Desktop loading of Google Fonts families chosen in the Typography panel.

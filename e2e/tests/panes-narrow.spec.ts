@@ -1,6 +1,6 @@
 import { test, expect, Locator, Page } from "@playwright/test";
 import { serverNotes } from "./helpers";
-import { chrome, menu, row } from "./binder-helpers";
+import { menu, row } from "./binder-helpers";
 import {
   binderUp,
   clickRow,
@@ -80,7 +80,6 @@ test("one layout as columns, tabs and stops: switching keeps unsaved text, a wid
   await expect(pane(page, 2)).toHaveAttribute("role", "tabpanel");
   // Typed into, and left for another tab at once, inside the scene's 3s save.
   await typeIn(page, 2, " At 900.");
-  await chrome(page);
   await tabs(page).nth(0).click();
   await selected(tabs(page), page, 0);
   await tabs(page).nth(2).click();
@@ -106,7 +105,7 @@ test("one layout as columns, tabs and stops: switching keeps unsaved text, a wid
   await stops(page).nth(2).click();
   await typeIn(page, 2, " At 390.");
   await expect(page.locator("#pane-stops")).toHaveCount(0);
-  await chrome(page);
+  await page.keyboard.press("Escape");
   await expect(stops(page)).toHaveCount(3);
   await stops(page).nth(0).click();
   await selected(stops(page), page, 0);
@@ -141,7 +140,6 @@ test("as tabs: a split is the tab after it, the keys move along the strip, Delet
   // A split from the first tab: a tab after it, empty and selected.
   await tabs(page).nth(0).click();
   await selected(tabs(page), page, 0);
-  await chrome(page);
   await pane(page, 0).locator(".ps-split").click();
   await expect(tabs(page)).toHaveText(["Harbour", "Empty", "Ines"]);
   await selected(tabs(page), page, 1);
@@ -171,7 +169,6 @@ test("as tabs: a split is the tab after it, the keys move along the strip, Delet
   await page.keyboard.press("Control+Alt+ArrowRight");
   await selected(tabs(page), page, 1);
   // Delete on the empty tab closes it.
-  await chrome(page);
   await tabs(page).nth(1).focus();
   await page.keyboard.press("Delete");
   await expect(tabs(page)).toHaveText(["Harbour", "Ines"]);
@@ -211,7 +208,9 @@ test("as tabs: a follow pane is retargeted while its tab is hidden; presets and 
   // A preset, as tabs: three places, three tabs.
   await preset(page, "Three columns");
   await expect(tabs(page)).toHaveCount(3);
-  expect((await storedLayout(page, (page.url().match(/project\/([^/?#]+)/) ?? [])[1]!))?.columns?.length ?? 3).toBe(3);
+  // (Stored a moment after it changes.)
+  const bookId = page.url().match(/project\/([^/?#]+)/)![1];
+  await expect.poll(async () => (await storedLayout(page, bookId))?.columns?.length).toBe(3);
 
   // A row dropped on the right of the pane in front: a tab after it.
   await preset(page, "Single");
@@ -244,7 +243,6 @@ test("on a phone: the binder sheet over the stop in front, a POV chip jumps to i
   await page.setViewportSize({ width: 390, height: 800 });
   await expect(stops(page)).toHaveText(["Harbour", "Tomas"]);
   // No split on a phone: the strip offers none, and the keys say why.
-  await chrome(page);
   await expect(pane(page, 1).locator(".ps-split, .ps-split-down")).toHaveCount(0);
   await editorOf(page, 1).locator("[data-pm-editor]").click();
   await page.keyboard.press("Control+Alt+Shift+ArrowRight");

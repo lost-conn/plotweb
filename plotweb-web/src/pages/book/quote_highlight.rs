@@ -15,7 +15,6 @@ use std::rc::Rc;
 
 use rinch_editor_core::{Attrs, Decoration, DecorationSet, EditorState, Node, Plugin, PluginKey, Pos, Transaction};
 
-use crate::pages::quote_match;
 use crate::rinch_backend::EditorHandle;
 
 const KEY: PluginKey = PluginKey("plotweb-quote");
@@ -30,6 +29,8 @@ const STEP_MS: u64 = 250;
 struct Shown {
     from: usize,
     to: usize,
+    /// Where words were, with none left to highlight: `from` is `to`.
+    spot: bool,
     /// Which highlight this is: the end of an earlier one is not this one's.
     no: u64,
     since: u64,
@@ -53,7 +54,7 @@ impl Plugin for QuoteHighlight {
 
     fn apply(&self, tr: &Transaction, _: &EditorState, _: &Node, prev: Option<&dyn Any>) -> Option<Rc<dyn Any>> {
         let next = match tr.get_meta_as(KEY.0) {
-            Some(Ask::Show { from, to, no }) => Shown { from: from.0, to: to.0, no, since: tr.time(), step: 0 },
+            Some(Ask::Show { from, to, no }) => Shown { from: from.0, to: to.0, spot: from == to, no, since: tr.time(), step: 0 },
             Some(Ask::End) => return None,
             None => {
                 let shown = *prev?.downcast_ref::<Shown>()?;
@@ -70,11 +71,15 @@ impl Plugin for QuoteHighlight {
                 }
             }
         };
-        (next.from < next.to).then(|| Rc::new(next) as Rc<dyn Any>)
+        // A spot stays one; words that are gone are not one of their own accord.
+        (next.spot || next.from < next.to).then(|| Rc::new(next) as Rc<dyn Any>)
     }
 
     fn decorations(&self, state: &EditorState) -> DecorationSet {
         let Some(shown) = state.plugin_state::<Shown>(KEY) else { return DecorationSet::empty() };
+        if shown.spot {
+            return DecorationSet::new(spot(&state.doc, shown.from).into_iter().collect());
+        }
         let class = match shown.step {
             0 => "feedback-highlight".to_string(),
             step => format!("feedback-highlight feedback-highlight-{}", step.min(7)),
@@ -90,7 +95,8 @@ pub(super) fn register(handle: &EditorHandle) {
 }
 
 /// Highlight `from..to` in `handle`'s document, in place of whatever was highlighted. Not an
-/// edit: the document, its history, the caret and the save state stay as they are.
+/// edit: the document, its history, the caret and the save state stay as they are. The same
+/// place twice is a spot between words, which is marked there.
 pub(super) fn show(handle: &EditorHandle, from: Pos, to: Pos) {
     thread_local!(static LAST: Cell<u64> = const { Cell::new(0) });
     let no = LAST.get() + 1;
@@ -116,30 +122,23 @@ fn ending(state: &EditorState, no: u64) -> Option<Transaction> {
     Some(asking(state, Ask::End))
 }
 
-/// Where `doc` reads `quote`, the place most like `context` if it does more than once
-/// ([`quote_match::find_quote_or_start`]).
-pub(super) fn find(doc: &Node, quote: &str, context: &str) -> Option<(Pos, Pos)> {
-    // The document's text with a space between blocks, as a selection across them reads, and
-    // where in it and in the document each run of text starts.
-    let mut text = String::new();
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    doc.nodes_between(0, doc.content_size(), &mut |node, pos, _| {
-        if let Some(run) = node.text() {
-            runs.push((text.len(), pos));
-            text.push_str(run);
-        } else if !node.is_inline() || node.type_name() == "hard_break" {
-            text.push(' ');
-        }
-        true
-    });
-    let (start, end) = quote_match::find_quote_or_start(&text, quote, context)?;
-    // The run holding the character at `byte`, which is never one of the spaces put in here:
-    // a quote is matched from its first letter to its last.
-    let pos = |byte: usize, upto: usize| {
-        let &(at, pos) = runs.iter().rfind(|(at, _)| *at <= byte)?;
-        Some(Pos(pos + text[at..upto].chars().count()))
+/// A spot between words, which has nothing of its own to draw on: an edge of the character
+/// beside it, before it if its paragraph has one there.
+fn spot(doc: &Node, at: usize) -> Option<Decoration> {
+    let in_text = |from: usize| {
+        let mut is = false;
+        doc.nodes_between(from, from + 1, &mut |node, _, _| {
+            is |= node.is_text();
+            true
+        });
+        is
     };
-    Some((pos(start, start)?, pos(end - 1, end)?))
+    let (from, class) = match at.checked_sub(1) {
+        Some(before) if in_text(before) => (before, "feedback-spot-after"),
+        _ if at < doc.content_size() && in_text(at) => (at, "feedback-spot-before"),
+        _ => return None,
+    };
+    Some(Decoration::inline(Pos(from), Pos(from + 1), Attrs::new().with("class", class)))
 }
 
 #[cfg(test)]
@@ -147,8 +146,13 @@ mod tests {
     use super::*;
     use rinch_editor_core::{Schema, Selection};
 
+    fn find(doc: &Node, quote: &str, context: &str) -> Option<(Pos, Pos)> {
+        let model = plotweb_crdt::feedback_anchor::ModelText::of(doc);
+        crate::pages::book::passages::search(&model, quote, context).map(|f| (f.from, f.to))
+    }
+
     fn editing(html: &str) -> EditorState {
-        let schema = Rc::new(Schema::starter_kit());
+        let schema = Rc::new(plotweb_text::schema());
         let slice = rinch_editor_core::serialize::slice_from_html(&schema, html).unwrap();
         let doc = schema.branch("doc", slice.content).unwrap();
         let mut plugins = rinch_editor_core::default_plugins();
@@ -277,6 +281,22 @@ mod tests {
         let state = state.apply(tr);
         assert_eq!(drawn(&state), None);
         assert!(ending(&state, 1).is_none());
+    }
+
+    #[test]
+    fn a_spot_is_an_edge_of_what_is_beside_it() {
+        let shown = |html: &str, at: usize| {
+            let state = editing(html);
+            state.apply(asking(&state, Ask::Show { from: Pos(at), to: Pos(at), no: 1 }))
+        };
+        let state = shown("<p>The lake.</p><p></p>", 5);
+        assert_eq!(drawn(&state), Some((" ".into(), "feedback-spot-after".into())));
+        // It moves with the text, and ends by itself like any other.
+        let state = typed(&state, 1, "Oh. ", 100);
+        assert_eq!(drawn(&state).unwrap().0, " ");
+        assert_eq!(drawn(&state.apply(ending(&state, 1).unwrap())), None);
+        assert_eq!(drawn(&shown("<p>The lake.</p>", 1)), Some(("T".into(), "feedback-spot-before".into())));
+        assert_eq!(drawn(&shown("<p>The lake.</p><p></p>", 12)), None, "an empty paragraph has nothing to draw on");
     }
 
     #[test]

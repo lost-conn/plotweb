@@ -15,15 +15,20 @@
 //!                      statuses? (JSON array of {key, label}: the scene status list, P8;
 //!                      absent = the starting list idea / draft / revised; written whole
 //!                      by `card::set_statuses`, read as the union of its conflicting
-//!                      values, P8d) }
+//!                      values, P8d),
+//!                      preset:{id}? (JSON str): the project's text presets, one key each,
+//!                      [`presets`] }
 //!   manuscripts: Map<root node id, Map { levels (JSON array str), numbering (word),
 //!                                        font_settings (JSON str),
 //!                                        goal_day?, goal_week? (integer), goal_count?
 //!                                        (word), words:{date}:{writer}? (JSON array
 //!                                        str): word count goals, [`goal`];
-//!                                        link_limit? (integer), link_pinned? (bool):
+//!                                        link_limit? (integer),
+//!                                        link_limit_node? (JSON), link_pinned? (bool):
 //!                                        what a new beta link starts from,
-//!                                        [`link_defaults`] }>
+//!                                        [`link_defaults`];
+//!                                        spellcheck? (bool, `false` = off),
+//!                                        [`spellcheck`] }>
 //!   nodes:       Map<node id, Map {
 //!     title, kind ("manuscript" | "node"), role?, numbered (bool), excluded (bool),
 //!     body? (body document id), loc (Loc JSON — see below),
@@ -401,6 +406,25 @@ impl Project {
         get_obj(&self.doc, &ROOT, "nodes")
             .map(|nodes| self.doc.keys(&nodes).collect())
             .unwrap_or_default()
+    }
+
+    /// Every id the `nodes` map holds, the node made first in front: by the operation that
+    /// made it, which is the same on every replica and which nothing changes later. Two
+    /// made at once stand by actor.
+    pub fn oldest_first(&self) -> Vec<String> {
+        let Some(nodes) = get_obj(&self.doc, &ROOT, "nodes") else {
+            return Vec::new();
+        };
+        let mut made: Vec<(u64, Vec<u8>, String)> = self
+            .doc
+            .keys(&nodes)
+            .filter_map(|key| match get_obj(&self.doc, &nodes, &key)? {
+                ObjId::Id(counter, actor, _) => Some((counter, actor.to_bytes().to_vec(), key)),
+                ObjId::Root => None,
+            })
+            .collect();
+        made.sort();
+        made.into_iter().map(|(_, _, key)| key).collect()
     }
 
     /// The highest stamp counter anywhere in the document: every conflicting value, and
@@ -2703,6 +2727,8 @@ pub mod card;
 pub mod duplicate;
 pub mod goal;
 pub mod link_defaults;
+pub mod spellcheck;
+pub mod presets;
 
 #[cfg(test)]
 mod tests;

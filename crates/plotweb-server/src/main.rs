@@ -167,6 +167,8 @@ async fn main() {
     let beta_state = state.clone();
     let history_state = state.clone();
     let links_state = state.clone();
+    let limits_state = state.clone();
+    let anchors_state = state.clone();
     let history_boot_state = state.clone();
 
     // Static files — serve the built frontend, with SPA fallback to index.html
@@ -174,10 +176,12 @@ async fn main() {
     let index_path = format!("{}/index.html", dist_path);
     let serve_dir = ServeDir::new(&dist_path).not_found_service(ServeFile::new(&index_path));
 
-    let session = session_layer(state.db.clone()).await;
+    let db = state.db.clone();
+    let session = session_layer(db.clone()).await;
     let app = with_sessions(
         Router::new().merge(api_router(state)).fallback_service(serve_dir),
         session,
+        db,
     );
 
     // Say which books read from the canonical store. Without this the only way to
@@ -231,6 +235,12 @@ async fn main() {
     // but lost the index (a reload within its save's delay) leaves no device without
     // the note's edges. Writes only an index that is out of step; see `note_index`.
     tokio::spawn(plotweb_server::note_index::run(links_state));
+
+    // What is stored of how far each beta link reads follows the manuscript.
+    tokio::spawn(plotweb_server::beta_limits::run(limits_state));
+
+    // Comments from before their places were kept get one where there is one possible match.
+    tokio::spawn(plotweb_server::beta_anchors::run_boot(anchors_state));
 
     // Boot is done: hand the listener over to the app.
     gate.open(app);

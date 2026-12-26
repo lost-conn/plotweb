@@ -3,7 +3,7 @@
 //!
 //! What is wanted is what this tab holds unsent and what the device's store marks unsent
 //! (another tab's work too). It is re-sent every [`RESEND_MS`] so a backoff does not
-//! outlast the wait. Offline it is refused at once, as it is when some of that work will
+//! outlast the wait. Offline (or while the server has not been heard from) it is refused at once, as it is when some of that work will
 //! not be sent this session (given up, or a sign-in wanted), and a wait that does not end
 //! is given up after `binder_model::DUP_WAIT_LIMIT_MS`.
 
@@ -84,7 +84,9 @@ fn wait(job: SendFirst, waited_ms: u32, done: Done) {
         // A held book takes no write, so no copy; what it holds can still be read, so an
         // export is refused only if something of it is waiting to be sent.
         let held = crate::sync::book_is_held(&book) && (job.what == SendFor::Copy || !unsent.is_empty());
-        let step = binder_model::dup_wait(crate::platform::is_offline(), held, unsent.len(), stuck.len(), waited_ms);
+        // Opened without the server and still not heard from: known, so said at once.
+        let offline = crate::platform::is_offline() || crate::session::unconfirmed();
+        let step = binder_model::dup_wait(offline, held, unsent.len(), stuck.len(), waited_ms);
         match step {
             DupWait::Offline => done(Err(Refusal::Offline)),
             DupWait::Held => done(Err(Refusal::Other(crate::api::HELD_MESSAGE.to_string()))),

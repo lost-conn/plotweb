@@ -1,438 +1,442 @@
-import { test, expect, Page } from "@playwright/test";
-import {
-  addChapter,
-  createBook,
-  importChapters,
-  openChapter,
-  registerNewUser,
-  returnChrome,
-  typeInEditor,
-} from "./helpers";
-import { clickRow, panesProject, ready, shows, typeIn } from "./panes-helpers";
+import { test, expect, Locator, Page } from "@playwright/test";
+import { addChapter, createBook, createNote, importChapters, noteRow, openChapter, registerNewUser, typeInEditor } from "./helpers";
+import { binderUp, clickRow, editorOf, panesProject, ready, shows, typeIn } from "./panes-helpers";
 
 /**
- * Chrome fade-away while typing in the chapter editor.
- *
- * `.book-workspace.is-writing` / `.editor-layout.is-writing` are set for as
- * long as the author is actively typing (see `editor_writing` in
- * `pages/book/mod.rs`) unless the per-device "While writing, hide" picker (Typography
- * pane, `#pw-chrome-fade`) says "Nothing". With "Sidebar only" the sidebar (and beside
- * panes the tools rail) goes and everything of the editor's stays, and only a reach for
- * the sidebar brings it back. By default, on desktop (>= 769px, the
- * default Playwright viewport used here) the `.book-sidebar` (276px) and,
- * when open, the `.editor-feedback-sidebar` (300px) collapse all the way to
- * zero width over a 320ms transition (`--pw-dur-slow`) so `.editor-content`
- * re-centers on the viewport; the `.editor-topbar` and `.toolbar` collapse to
- * zero height the same way (fading with opacity too), and so does the "Notes
- * here" row (`.chapter-backlinks`) when a chapter has any. `.editor-footer`
- * (word count + save indicator) stays fully visible and interactive
- * throughout.
- *
- * The chrome comes back on Escape, or on a pointer move into a *reveal zone*
- * near where the collapsed chrome lives at rest — a strip down the left edge,
- * a band across the top, a strip down the right edge (see
- * `pages/book/chrome_zone.rs`) — unless it is over the text there, which the chrome would
- * move from under it; pushed on past the window's edge it counts again. A move that stays over the prose in the
- * middle of the screen is a no-op — that's the whole point: reading back what
- * you just typed shouldn't un-collapse the chrome out from under you. There
- * is no idle-return timer, so once collapsed it stays collapsed indefinitely
- * while the author keeps typing, reads over the prose, or simply stops
- * touching the mouse.
+ * The collapse buttons of the sidebar, the header and the toolbar (`pages/book/bars_model.rs`):
+ * nothing hides by itself; a collapsed bar gives its room to the text and leaves a handle,
+ * where the pointer or the keyboard brings it up over the text, and a press expands it.
  */
 
-/** The sidebar's width when it is showing: the binder's. */
-const RESTING = "276px";
+const KEY = "chrome/v2/collapsed";
+type Bar = "sidebar" | "header" | "toolbar";
 
-const bookWorkspace = (page: Page) => page.locator(".book-workspace");
-const editorLayout = (page: Page) => page.locator(".editor-layout");
-const bookSidebar = (page: Page) => page.locator(".book-sidebar");
-const editorTopbar = (page: Page) => page.locator(".editor-topbar");
-// `.toolbar` is shared with the (always-mounted, hidden) note editor's own
-// toolbar — scope to the chapter editor's `.editor-layout` the same way
-// `editorContent` above scopes `.editor-content` to `#editor-main`.
-const toolbar = (page: Page) => page.locator(".editor-layout .toolbar");
-const editorFooter = (page: Page) => page.locator(".editor-footer");
-// `.editor-content` is shared with the (always-mounted, hidden) note editor's
-// `#note-editor-main` — scope to the chapter editor's own id.
-const editorContent = (page: Page) => page.locator("#editor-main.editor-content");
+const editor = (page: Page) => page.locator(".editor-layout");
+const surface = (page: Page) => page.locator("#editor-main [data-pm-editor]");
+/** The bar itself, in the scene's editor. */
+const bar = (page: Page, which: Bar) =>
+  which === "sidebar" ? page.locator(".book-sidebar") : editor(page).locator(`.${which}-slot > .bar`);
+const handle = (page: Page, which: Bar) =>
+  (which === "sidebar" ? page.locator(".book-workspace") : editor(page)).getByRole("button", {
+    name: `Expand ${which}`,
+    exact: true,
+  }).and(page.locator(".bar-handle"));
+const collapse = (page: Page, which: Bar) =>
+  bar(page, which).getByRole("button", { name: `Collapse ${which}`, exact: true });
 
-/** Set up a book with one chapter open in the editor, ready to type into. */
-async function openFreshChapter(page: Page) {
+async function collapseAll(page: Page) {
+  for (const which of ["sidebar", "header", "toolbar"] as const) {
+    await collapse(page, which).click();
+    await expect(bar(page, which)).toBeHidden();
+    await expect(handle(page, which)).toBeVisible();
+  }
+}
+
+/** Off every bar and handle. */
+async function away(page: Page) {
+  const { width, height } = page.viewportSize()!;
+  await page.mouse.move(width / 2, height * 0.7);
+}
+
+const top = async (at: Locator) => (await at.boundingBox())!.y;
+const line = (page: Page, n: number) => surface(page).locator("p").nth(n - 1);
+
+/** A long scene, open; every paragraph several lines. */
+async function longScene(page: Page, viewport = { width: 1440, height: 900 }) {
+  await page.setViewportSize(viewport);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Long Lines");
+  await importChapters(page, bookId, [
+    {
+      title: "Long",
+      paragraphs: Array.from(
+        { length: 60 },
+        (_, i) => `Line ${i + 1} of the harbour log. ${"The tide came in over the flats while the lamps were still lit. ".repeat(4)}`,
+      ),
+    },
+  ]);
+  await openChapter(page, "Long");
+  await expect(line(page, 5)).toBeVisible();
+  await expect(editor(page).locator("[data-pm-readonly]")).toHaveCount(0);
+  return bookId;
+}
+
+/** The first paragraph in sight, by number. */
+const firstInSight = (page: Page) =>
+  page.evaluate(() => {
+    const view = document.querySelector(".editor-layout .editor-scroll")!.getBoundingClientRect();
+    const ps = [...document.querySelectorAll("#editor-main [data-pm-editor] p")];
+    return ps.findIndex((p) => p.getBoundingClientRect().bottom > view.top + 1) + 1;
+  });
+
+test("nothing hides while writing, and what used to fade by choice is not asked about", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("chrome/v1/fade", "1"));
   await registerNewUser(page);
   await createBook(page, "Chrome Collapse Novel");
   await addChapter(page, "Chapter One");
   await openChapter(page, "Chapter One");
-}
-
-test("typing collapses the sidebar and centers the prose, and it stays collapsed past the old idle window", async ({
-  page,
-}) => {
-  await openFreshChapter(page);
-
-  await typeInEditor(page, "The chrome should get out of the way now.");
-
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  await expect(editorLayout(page)).toHaveClass(/is-writing/);
-
-  // Past the 320ms width/opacity transition.
-  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe("0px");
-
-  // The footer (word count + save indicator) stays fully visible the whole time.
-  await expect(editorFooter(page)).toBeVisible();
-  await expect(editorFooter(page)).toHaveCSS("opacity", "1");
-
-  // With the sidebar gone, the prose column re-centers on the viewport rather
-  // than staying offset into the space the sidebar used to occupy.
-  const viewport = page.viewportSize();
-  if (!viewport) throw new Error("no viewport size reported");
-  await expect
-    .poll(async () => {
-      const box = await editorContent(page).boundingBox();
-      if (!box) return NaN;
-      const boxCenter = box.x + box.width / 2;
-      return Math.abs(boxCenter - viewport.width / 2);
-    })
-    .toBeLessThan(8);
-
-  // No idle timer brings the chrome back on its own — wait well past the old
-  // 2.5s idle window and confirm the chrome is still collapsed.
-  await page.waitForTimeout(3500);
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  await expect(editorLayout(page)).toHaveClass(/is-writing/);
-  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe("0px");
-});
-
-test("the topbar and toolbar collapse to zero height while writing, and restore on reveal", async ({ page }) => {
-  await openFreshChapter(page);
-
-  // Comfortably non-zero at rest.
-  const restHeight = await editorTopbar(page).evaluate((el) => getComputedStyle(el).height);
-  expect(parseFloat(restHeight)).toBeGreaterThan(10);
-
-  await typeInEditor(page, "Shrink, topbar and toolbar.");
-  await expect(editorLayout(page)).toHaveClass(/is-writing/);
-
-  await expect.poll(async () => editorTopbar(page).evaluate((el) => getComputedStyle(el).height)).toBe("0px");
-  await expect.poll(async () => toolbar(page).evaluate((el) => getComputedStyle(el).height)).toBe("0px");
-
-  await returnChrome(page);
-  await expect
-    .poll(async () => editorTopbar(page).evaluate((el) => getComputedStyle(el).height))
-    .not.toBe("0px");
-  await expect.poll(async () => toolbar(page).evaluate((el) => getComputedStyle(el).height)).not.toBe("0px");
-});
-
-test("Escape brings the chrome back immediately", async ({ page }) => {
-  await openFreshChapter(page);
-
-  await typeInEditor(page, "Escape should restore the chrome.");
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-
-  await page.keyboard.press("Escape");
-
-  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
-  await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
-  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
-});
-
-test("moving the mouse over the prose does not bring the chrome back", async ({ page }) => {
-  await openFreshChapter(page);
-
-  // Click (to focus the editor surface) and only THEN type, so the click's own
-  // pointer position doesn't count as "the" mouse move the assertions below
-  // need to be distinct from.
-  const surface = page.locator("#editor-main [data-pm-editor]");
-  await surface.click();
-  await page.keyboard.type("Reading this back should not restore the chrome.");
-
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-
-  const viewport = page.viewportSize();
-  if (!viewport) throw new Error("no viewport size reported");
-  // Well clear of the left/top/right reveal zones (see `chrome_zone.rs`:
-  // 56px edge strips, a 160px top band) — squarely in the prose.
-  await page.mouse.move(viewport.width / 2, viewport.height / 2);
-  await page.mouse.move(viewport.width / 2 - 40, viewport.height / 2 + 60);
-
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  await expect(editorLayout(page)).toHaveClass(/is-writing/);
-  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe("0px");
-});
-
-test("moving the mouse into an edge reveal zone brings the chrome back", async ({ page }) => {
-  await openFreshChapter(page);
-
-  const surface = page.locator("#editor-main [data-pm-editor]");
-  await surface.click();
-  await page.keyboard.type("Reaching for the sidebar should restore the chrome.");
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-
-  // Inside the left-edge strip (x <= 56px).
-  await page.mouse.move(20, 400);
-
-  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
-  await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
-  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
-});
-
-test("moving the mouse into the top band brings the chrome back", async ({ page }) => {
-  await openFreshChapter(page);
-
-  const surface = page.locator("#editor-main [data-pm-editor]");
-  await surface.click();
-  await page.keyboard.type("Reaching for the toolbar should restore the chrome.");
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-
-  const viewport = page.viewportSize();
-  if (!viewport) throw new Error("no viewport size reported");
-  // Inside the top band (y <= 160px), away from either edge strip.
-  await page.mouse.move(viewport.width / 2, 30);
-
-  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
-  await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
-});
-
-/** Pick what goes while writing, in the Typography pane (`"1"` both, `"sidebar"`, `"0"`). */
-async function choose(page: Page, value: "1" | "sidebar" | "0") {
-  await returnChrome(page);
+  await typeInEditor(page, "The chrome stays where it is.");
+  await page.waitForTimeout(500);
+  for (const which of ["sidebar", "header", "toolbar"] as const) {
+    await expect(bar(page, which)).toBeVisible();
+    await expect(bar(page, which)).toHaveCSS("opacity", "1");
+    await expect(handle(page, which)).toBeHidden();
+    await expect(collapse(page, which)).toHaveAttribute("aria-expanded", "true");
+  }
   await page.locator("#tool-typography").click();
-  await page.locator("#pw-chrome-fade").selectOption(value);
-}
+  await expect(page.locator("#font-preview")).toBeVisible();
+  await expect(page.getByText("While writing, hide")).toHaveCount(0);
+});
 
-const height = (at: ReturnType<typeof toolbar>) => at.evaluate((el) => el.getBoundingClientRect().height);
-const proseTop = async (page: Page) => (await page.locator("#editor-main [data-pm-editor] p").first().boundingBox())!.y;
-
-/** Only the sidebar is gone: the header and toolbar are as they were, and take a press. */
-async function onlyTheSidebarIsGone(page: Page) {
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
-  await expect.poll(() => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe("0px");
-  for (const bar of [editorTopbar(page), toolbar(page)]) {
-    await expect(bar).toHaveCSS("opacity", "1");
-    await expect(bar).toHaveCSS("pointer-events", "auto");
+test("each bar collapses, gives its room to the text, and is as it was left after a reload", async ({ page }) => {
+  await longScene(page);
+  const room = () => editor(page).locator(".editor-scroll").boundingBox();
+  let was = (await room())!;
+  await collapse(page, "sidebar").click();
+  await expect(bar(page, "sidebar")).toBeHidden();
+  await expect.poll(async () => (await room())!.width - was.width).toBeGreaterThan(250);
+  let now = (await room())!;
+  for (const which of ["header", "toolbar"] as const) {
+    was = now;
+    await collapse(page, which).click();
+    await expect(bar(page, which)).toBeHidden();
+    await page.waitForTimeout(200);
+    now = (await room())!;
+    expect(now.height - was.height).toBeGreaterThan(20);
   }
-}
+  expect(await page.evaluate((k) => localStorage.getItem(k), KEY)).toBe("sidebar,header,toolbar");
 
-test("nothing to hide: typing collapses nothing", async ({ page }) => {
-  await openFreshChapter(page);
-  await expect(bookSidebar(page)).toBeVisible();
-
-  await typeInEditor(page, "Turn the fade off.");
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  await choose(page, "0");
-
-  await openChapter(page, "Chapter One");
-  await typeInEditor(page, " Nothing should collapse now.");
-  await page.waitForTimeout(500);
-  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
-  await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
-  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
+  await page.reload();
+  await expect(line(page, 1)).toBeVisible();
+  for (const which of ["sidebar", "header", "toolbar"] as const) {
+    await expect(bar(page, which)).toBeHidden();
+    await expect(handle(page, which)).toHaveAttribute("aria-expanded", "false");
+    // A press on what is left brings it back for good.
+    await handle(page, which).click();
+    await expect(bar(page, which)).toBeVisible();
+    await expect(handle(page, which)).toBeHidden();
+    await away(page);
+    await page.waitForTimeout(400);
+    await expect(bar(page, which)).toBeVisible();
+  }
+  expect(await page.evaluate((k) => localStorage.getItem(k), KEY)).toBe("");
 });
 
-test("sidebar only: the toolbar stays, the prose does not move down or up, and using it brings nothing back", async ({
-  page,
-}) => {
-  await openFreshChapter(page);
-  await choose(page, "sidebar");
-  await openChapter(page, "Chapter One");
-  await typeInEditor(page, "A first line.");
-  await returnChrome(page);
-  const bars = [await height(editorTopbar(page)), await height(toolbar(page))];
-  const top = await proseTop(page);
+test("the pointer on a handle brings its bar up over the text, which does not move; off it, it goes", async ({ page }) => {
+  await longScene(page);
+  await collapseAll(page);
+  await away(page);
+  for (const which of ["sidebar", "header", "toolbar"] as const) {
+    const before = await line(page, 2).boundingBox();
+    // Passing over is not resting.
+    await handle(page, which).hover();
+    await away(page);
+    await page.waitForTimeout(300);
+    await expect(bar(page, which)).toBeHidden();
 
-  await page.keyboard.type(" And more.");
-  await onlyTheSidebarIsGone(page);
-  // Past the transition.
-  await page.waitForTimeout(500);
-  expect([await height(editorTopbar(page)), await height(toolbar(page))]).toEqual(bars);
-  expect(Math.abs((await proseTop(page)) - top)).toBeLessThan(1);
-
-  // The first button of the toolbar is at the window's left edge now: a trip to it, and a
-  // press, is not a reach for the sidebar. Nor is one anywhere else along the top or right.
-  const first = toolbar(page).locator(".rinch-action-icon").first();
-  const at = (await first.boundingBox())!;
-  expect(at.x).toBeLessThan(56);
-  await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2, { steps: 4 });
-  await onlyTheSidebarIsGone(page);
-  await first.click();
-  await onlyTheSidebarIsGone(page);
-  const viewport = page.viewportSize()!;
-  await page.mouse.move(viewport.width / 2, 20);
-  await page.mouse.move(viewport.width - 10, 400);
-  await onlyTheSidebarIsGone(page);
-
-  // The left edge below the toolbar is.
-  await page.mouse.move(20, 400);
-  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
-  await expect.poll(() => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
-
-  // And Escape.
-  await typeInEditor(page, " Again.");
-  await onlyTheSidebarIsGone(page);
-  await returnChrome(page);
-  await expect.poll(() => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
-});
-
-test("the choice stays across a reload (per-device, not per-session), each of the three", async ({ page }) => {
-  test.setTimeout(90_000);
-  await openFreshChapter(page);
-  for (const value of ["sidebar", "0", "1"] as const) {
-    await choose(page, value);
-    // Give the fire-and-forget local-storage write (`crate::chrome_settings::persist`) a
-    // moment to land before the reload that would otherwise race it.
+    await handle(page, which).hover();
+    await expect(bar(page, which)).toBeVisible();
+    expect(await line(page, 2).boundingBox()).toEqual(before);
+    // It stays under the pointer.
+    const box = (await bar(page, which).boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 5 });
     await page.waitForTimeout(500);
-    await page.reload();
-    await openChapter(page, "Chapter One");
-    await typeInEditor(page, `Kept ${value}.`);
-    if (value === "sidebar") {
-      await onlyTheSidebarIsGone(page);
-    } else if (value === "0") {
-      await page.waitForTimeout(500);
-      await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
-    } else {
-      await expect(editorLayout(page)).toHaveClass(/is-writing/);
-      await expect.poll(() => height(toolbar(page))).toBe(0);
-    }
-    await returnChrome(page);
-    await page.locator("#tool-typography").click();
-    await expect(page.locator("#pw-chrome-fade")).toHaveValue(value);
-    await openChapter(page, "Chapter One");
+    await expect(bar(page, which)).toBeVisible();
+    await away(page);
+    await expect(bar(page, which)).toBeHidden();
+    expect(await line(page, 2).boundingBox()).toEqual(before);
   }
 });
 
-test("on a phone, sidebar only keeps the header and toolbar while writing", async ({ page }) => {
-  await openFreshChapter(page);
-  await choose(page, "sidebar");
-  await openChapter(page, "Chapter One");
-  await page.setViewportSize({ width: 390, height: 800 });
-  await typeInEditor(page, "Thumbs.");
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
-  await expect(editorTopbar(page)).toHaveCSS("opacity", "1");
-  await expect(toolbar(page)).toHaveCSS("opacity", "1");
+test("a toolbar that is up is used without losing the caret, and typing goes on", async ({ page }) => {
+  await longScene(page);
+  await collapse(page, "toolbar").click();
+  await line(page, 3).click();
+  await page.keyboard.press("End");
+  await page.keyboard.type("AA");
+  await handle(page, "toolbar").hover();
+  await bar(page, "toolbar").locator("[title^=Bold]").click();
+  await page.keyboard.type("BB");
+  await expect(line(page, 3).locator("strong")).toHaveText("BB");
+  // Expanded and collapsed again with the caret in the text: not a keystroke lost.
+  await bar(page, "toolbar").getByRole("button", { name: "Expand toolbar" }).click();
+  await page.keyboard.type("CC");
+  await collapse(page, "toolbar").click();
+  await page.keyboard.type("DD");
+  await expect(line(page, 3).locator("strong")).toHaveText("BBCCDD");
 });
 
-test("beside another pane, sidebar only keeps each pane's strip, header and toolbar", async ({ page }) => {
+test("by keyboard: Tab on the handle brings it up, focus in it keeps it, Escape and Enter", async ({ page }) => {
+  await longScene(page);
+  await collapse(page, "header").focus();
+  await page.keyboard.press("Enter");
+  // The keyboard is on what undoes it, and the bar stays down.
+  await expect(handle(page, "header")).toBeFocused();
+  await page.waitForTimeout(300);
+  await expect(bar(page, "header")).toBeHidden();
+
+  // Away and back: up; on into it: it stays; Escape: back on the handle, down.
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(handle(page, "header")).toBeFocused();
+  await expect(bar(page, "header")).toBeVisible();
+  await bar(page, "header").locator(".editor-title-input input").focus();
+  await page.waitForTimeout(400);
+  await expect(bar(page, "header")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(bar(page, "header")).toBeHidden();
+  await expect(handle(page, "header")).toBeFocused();
+
+  // The keyboard gone elsewhere, it goes.
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(bar(page, "header")).toBeVisible();
+  await line(page, 3).click();
+  await expect(bar(page, "header")).toBeHidden();
+
+  await handle(page, "header").focus();
+  await page.keyboard.press("Enter");
+  await expect(handle(page, "header")).toBeHidden();
+  await expect(collapse(page, "header")).toBeFocused();
+});
+
+test("a field clicked in a bar that is up keeps it up without the pointer; Escape goes back to the text", async ({ page }) => {
+  await longScene(page);
+  await line(page, 3).click();
+  await collapse(page, "header").click();
+  await handle(page, "header").hover();
+  const title = bar(page, "header").locator(".editor-title-input input");
+  await title.click();
+  await away(page);
+  await page.waitForTimeout(500);
+  await expect(bar(page, "header")).toBeVisible();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" Night");
+  await page.keyboard.press("Escape");
+  await expect(bar(page, "header")).toBeHidden();
+  await expect(page.locator(".binder")).toContainText("Long Night");
+  await page.keyboard.type("@@");
+  await expect(line(page, 3)).toContainText("@@");
+});
+
+test("the sidebar stays up while its menu or a rename is open", async ({ page }) => {
+  await longScene(page);
+  await collapse(page, "sidebar").click();
+  await handle(page, "sidebar").hover();
+  await expect(bar(page, "sidebar")).toBeVisible();
+  const row = page.locator(".brow-wrap", { hasText: "Long" }).last();
+  await row.hover();
+  await row.locator(".bmore").first().click();
+  const menu = page.locator(".bmenu");
+  await expect(menu).toBeVisible();
+  await away(page);
+  await page.waitForTimeout(500);
+  await expect(bar(page, "sidebar")).toBeVisible();
+  // Escape is the menu's first.
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await away(page);
+  await page.mouse.move(700, 500);
+  await expect(bar(page, "sidebar")).toBeHidden();
+  // Nor does a button pressed there hold it up, once the pointer has left it.
+  await handle(page, "sidebar").hover();
+  await page.locator(".bsec.trash").click();
+  await away(page);
+  await expect(bar(page, "sidebar")).toBeHidden();
+  await page.keyboard.type("@@");
+  await expect(surface(page)).toContainText("@@");
+});
+
+test("one column: collapsing and expanding keep the place in the text", async ({ page }) => {
+  await longScene(page, { width: 1100, height: 800 });
+  await editor(page).locator(".editor-scroll").evaluate((el) => (el.scrollTop = 2500));
+  const at = await firstInSight(page);
+  expect(at).toBeGreaterThan(5);
+  for (const which of ["sidebar", "header", "toolbar"] as const) {
+    await collapse(page, which).click();
+    await page.waitForTimeout(250);
+    expect(await firstInSight(page), `${which} collapsed`).toBe(at);
+  }
+  for (const which of ["toolbar", "header", "sidebar"] as const) {
+    await handle(page, which).click();
+    await page.waitForTimeout(250);
+    expect(await firstInSight(page), `${which} expanded`).toBe(at);
+  }
+});
+
+test("two columns: a bar's room goes to the columns, the same text stays in sight", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("editor/v1/columns", "1"));
+  await longScene(page);
+  const scroll = editor(page).locator(".editor-scroll");
+  await expect(scroll).toHaveAttribute("data-columns");
+  await page.getByRole("button", { name: "Later columns" }).click();
+  await page.getByRole("button", { name: "Later columns" }).click();
+  const seen = () =>
+    page.evaluate(() => {
+      const view = document.querySelector("#editor-main")!.getBoundingClientRect();
+      return [...document.querySelectorAll("#editor-main [data-pm-editor] p")]
+        .map((p, i) => [i + 1, p.getClientRects()] as const)
+        .filter(([, rects]) => [...rects].some((r) => r.right > view.left + 1 && r.left < view.right - 1))
+        .map(([i]) => i);
+    });
+  await page.waitForTimeout(300);
+  const [first] = await seen();
+  expect(first).toBeGreaterThan(3);
+  let height = (await page.locator("#editor-main").boundingBox())!.height;
+  for (const which of ["header", "toolbar", "sidebar"] as const) {
+    await collapse(page, which).click();
+    await page.waitForTimeout(400);
+    expect(await seen(), `${which} collapsed`).toContain(first);
+    const now = (await page.locator("#editor-main").boundingBox())!.height;
+    if (which !== "sidebar") expect(now).toBeGreaterThan(height + 20);
+    height = now;
+  }
+  // Up, it moves no word.
+  const before = await line(page, first + 1).boundingBox();
+  await handle(page, "toolbar").hover();
+  await expect(bar(page, "toolbar")).toBeVisible();
+  expect(await line(page, first + 1).boundingBox()).toEqual(before);
+  await shot(page, "two-columns-toolbar-up");
+  await away(page);
+  await expect(bar(page, "toolbar")).toBeHidden();
+  await shot(page, "two-columns-collapsed");
+  // The caret, once there is one, is what stays.
+  await page.mouse.click(before!.x + 80, before!.y + 10);
+  await page.keyboard.type("@@");
+  for (const which of ["sidebar", "toolbar", "header"] as const) {
+    await handle(page, which).click();
+    await page.waitForTimeout(400);
+  }
+  await page.keyboard.type("@@");
+  await expect(surface(page)).toContainText("@@@@");
+  const caret = await page.locator("#editor-main [data-pm-caret]").boundingBox();
+  const view = (await page.locator("#editor-main").boundingBox())!;
+  expect(caret!.x).toBeGreaterThanOrEqual(view.x);
+  expect(caret!.x).toBeLessThanOrEqual(view.x + view.width);
+});
+
+test("a finger: no hover, a tap on the handle expands for good and touches nothing under it", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1000, height: 800 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  await longScene(page, { width: 1000, height: 800 });
+  for (const which of ["sidebar", "header", "toolbar"] as const) {
+    await collapse(page, which).tap();
+    await expect(bar(page, which)).toBeHidden();
+    const box = (await handle(page, which).boundingBox())!;
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(28);
+    await page.waitForTimeout(500);
+    await expect(bar(page, which)).toBeHidden();
+  }
+  await shot(page, "touch-collapsed");
+  for (const which of ["toolbar", "header", "sidebar"] as const) {
+    await handle(page, which).tap();
+    await expect(bar(page, which)).toBeVisible();
+    await expect(handle(page, which)).toBeHidden();
+    await page.waitForTimeout(500);
+    await expect(bar(page, which)).toBeVisible();
+  }
+  await context.close();
+});
+
+test("on a phone the header and toolbar collapse, the binder is the sheet it was", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 800 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  await page.addInitScript(([k]) => localStorage.setItem(k, "sidebar,header,toolbar"), [KEY]);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Thumbs");
+  await importChapters(page, bookId, [{ title: "One", paragraphs: ["A line.", "Another."] }]);
+  await page.goto(`/project/${bookId}`);
+  await binderUp(page);
+  await expect(page.locator(".sidebar-toggle")).toBeHidden();
+  await page.locator(".brow", { hasText: "One" }).tap();
+  await expect(line(page, 1)).toBeVisible();
+  await expect(handle(page, "sidebar")).toBeHidden();
+  await shot(page, "phone-collapsed");
+  for (const which of ["header", "toolbar"] as const) {
+    await handle(page, which).tap();
+    await expect(bar(page, which)).toBeVisible();
+  }
+  await shot(page, "phone-expanded");
+  await context.close();
+});
+
+test("beside other panes the header and toolbar collapse in all, and come up in one", async ({ page }) => {
   test.setTimeout(120_000);
-  await panesProject(page, "Keep The Bars");
+  await panesProject(page, "Bars Of Panes");
   await clickRow(page, "Harbour");
   await ready(page, 0);
   await clickRow(page, "Cliff", "Shift");
   await shows(page, 1, "Cliff");
-
-  const on = page.locator(".pane.on");
-  const panes = [page.locator(".pane-strip").first(), on.locator(".editor-topbar:visible"), on.locator(".toolbar:visible")];
-
-  // By default they fade with the sidebar.
-  await typeIn(page, 1, " Both.");
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  for (const bar of panes) await expect(bar).toHaveCSS("opacity", "0");
-  await expect(bookSidebar(page)).toHaveCSS("opacity", "0");
-
-  await choose(page, "sidebar");
-  await clickRow(page, "Cliff");
-  await shows(page, 1, "Cliff");
-  await typeIn(page, 1, " Sidebar only.");
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  await expect(bookSidebar(page)).toHaveCSS("opacity", "0");
-  for (const bar of panes) await expect(bar).toHaveCSS("opacity", "1");
-
-  // The toolbar is used without the sidebar coming back.
-  await on.locator(".toolbar:visible .rinch-action-icon").first().click();
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  // The sidebar keeps its place beside panes: the top of it is a reach too.
-  await page.mouse.move(20, 30);
-  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
-  await expect(bookSidebar(page)).toHaveCSS("opacity", "1");
+  const panes = [0, 1].map((n) => page.locator(".pane").nth(n));
+  const slot = (n: number, which: Bar) => panes[n].locator(`.editor-layout .${which}-slot`);
+  for (const which of ["header", "toolbar"] as const) {
+    await slot(1, which).getByRole("button", { name: `Collapse ${which}` }).click();
+    for (const n of [0, 1]) await expect(slot(n, which).locator("> .bar")).toBeHidden();
+  }
+  await expect(panes[0].locator(".pane-strip")).toBeVisible();
+  await slot(0, "header").locator(".bar-handle").hover();
+  await expect(slot(0, "header").locator("> .bar")).toBeVisible();
+  await expect(slot(1, "header").locator("> .bar")).toBeHidden();
+  await away(page);
+  await expect(slot(0, "header").locator("> .bar")).toBeHidden();
+  // The unfocused pane's toolbar can be seen when it is asked for.
+  await slot(0, "toolbar").locator(".bar-handle").hover();
+  await expect(slot(0, "toolbar").locator(".toolbar")).toBeVisible();
+  await shot(page, "panes-toolbar-up");
+  await typeIn(page, 1, " Still typing.");
+  await expect(editorOf(page, 1)).toContainText("Still typing.");
 });
 
-test("sidebar only, mid-writing, at 1440px", async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await registerNewUser(page);
-  const bookId = await createBook(page, "The Harbour Log");
-  await importChapters(page, bookId, [
-    { title: "Harbour", paragraphs: Array.from({ length: 8 }, () => "The tide came in over the flats while the lamps were still lit.") },
-  ]);
-  await openChapter(page, "Harbour");
-  await choose(page, "sidebar");
-  await openChapter(page, "Harbour");
-  await typeInEditor(page, " Writing now.");
-  await onlyTheSidebarIsGone(page);
-  await page.waitForTimeout(600);
-  if (process.env.SHOT_DIR) await page.screenshot({ path: `${process.env.SHOT_DIR}/sidebar-only-1440.png` });
+test("a note's header and toolbar are the same bars", async ({ page }) => {
+  await longScene(page);
+  await collapseAll(page);
+  await handle(page, "sidebar").click();
+  await createNote(page, "Ines");
+  const note = page.locator(".note-editor-pane");
+  await noteRow(page, "Ines").locator(".brow").click();
+  await expect(note.locator("[data-pm-editor]")).toBeVisible();
+  await expect(note.locator(".toolbar")).toBeHidden();
+  await note.locator(".toolbar-slot .bar-handle").hover();
+  await expect(note.locator(".toolbar")).toBeVisible();
+  await note.locator(".toolbar-slot .bar-handle").click();
+  await away(page);
+  await page.waitForTimeout(400);
+  await expect(note.locator(".toolbar")).toBeVisible();
+  await note.getByRole("button", { name: "Collapse toolbar" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(note.locator(".toolbar-slot .bar-handle")).toBeFocused();
 });
 
-/** A chapter that fills the window, typed in, its chrome gone: the text is under the top band. */
-async function writingInALongChapter(page: Page) {
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Long Lines");
-  await importChapters(page, bookId, [
-    { title: "Long", paragraphs: Array.from({ length: 60 }, (_, i) => `Line ${i + 1} of the harbour log.`) },
-  ]);
-  await openChapter(page, "Long");
-  await expect(line(page, 5)).toBeVisible();
-  await line(page, 5).click();
-  await page.keyboard.type("x");
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  await expect.poll(() => editorTopbar(page).evaluate((el) => getComputedStyle(el).height)).toBe("0px");
-}
-
-/** The nth paragraph (from 1). */
-const line = (page: Page, n: number) => page.locator("#editor-main [data-pm-editor] p").nth(n - 1);
-
-/** The middle of the first line of text wholly below the window's top, inside the top band. */
-async function lineInTheTopBand(page: Page) {
-  const box = await line(page, 1).boundingBox();
-  if (!box) throw new Error("no first line");
-  const at = { x: box.x + 60, y: box.y + box.height / 2 };
-  expect(at.y).toBeLessThan(160);
-  return at;
-}
-
-test("a press on a line near the top puts the caret in that line", async ({ page }) => {
-  // The pointer on its way there used to bring the chrome back, which moved the text: the
-  // press landed on the toolbar, or on another line.
-  await writingInALongChapter(page);
-  const at = await lineInTheTopBand(page);
-  await page.mouse.move(at.x, at.y, { steps: 3 });
-  await page.waitForTimeout(200); // a hand's pause before the press
+test("a selection dragged over a handle does not bring its bar up", async ({ page }) => {
+  await longScene(page);
+  await collapse(page, "toolbar").click();
+  const from = (await line(page, 2).boundingBox())!;
+  const to = (await handle(page, "toolbar").boundingBox())!;
+  await page.mouse.move(from.x + 100, from.y + 10);
   await page.mouse.down();
+  await page.mouse.move(from.x + 60, to.y + to.height / 2, { steps: 5 });
+  await page.waitForTimeout(400);
+  await expect(bar(page, "toolbar")).toBeHidden();
   await page.mouse.up();
-  await page.keyboard.type("@@");
-  await expect(line(page, 1)).toContainText("@@");
 });
 
-test("pushing the pointer past the text to the window's edge brings the chrome back", async ({ page }) => {
-  await writingInALongChapter(page);
-  const at = await lineInTheTopBand(page);
-  await page.mouse.move(at.x, at.y);
+test("what it looks like, in one column", async ({ page }) => {
+  test.skip(!process.env.SHOT_DIR, "pictures only");
+  await longScene(page);
+  await shot(page, "one-expanded");
+  await collapseAll(page);
+  await away(page);
   await page.waitForTimeout(400);
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  await page.mouse.move(at.x, 0);
-  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
+  await shot(page, "one-collapsed");
+  for (const which of ["sidebar", "header", "toolbar"] as const) {
+    await handle(page, which).hover();
+    await expect(bar(page, which)).toBeVisible();
+    await shot(page, `one-${which}-up`);
+    await away(page);
+    await expect(bar(page, which)).toBeHidden();
+  }
 });
 
-test("the pointer leaving the window over the text brings the chrome back", async ({ page }) => {
-  await writingInALongChapter(page);
-  const at = await lineInTheTopBand(page);
-  await page.mouse.move(at.x, at.y);
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-  // What the browser sends as the pointer goes out by the top, faster than a move is heard.
-  await page.locator("#editor-main [data-pm-editor]").evaluate((el) =>
-    el.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse", relatedTarget: null })),
-  );
-  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
-});
-
-test("a finger's tap on a line near the top puts the caret there and brings the chrome back", async ({ browser }) => {
-  const context = await browser.newContext({ viewport: { width: 1000, height: 800 }, hasTouch: true });
-  const page = await context.newPage();
-  await writingInALongChapter(page);
-  const at = await lineInTheTopBand(page);
-  await page.touchscreen.tap(at.x, at.y);
-  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
-  await page.waitForTimeout(400);
-  await page.keyboard.type("@@");
-  await expect(line(page, 1)).toContainText("@@");
-  await context.close();
-});
+async function shot(page: Page, name: string) {
+  if (process.env.SHOT_DIR) await page.screenshot({ path: `${process.env.SHOT_DIR}/${name}.png` });
+}

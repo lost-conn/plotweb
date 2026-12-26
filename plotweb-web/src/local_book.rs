@@ -594,17 +594,16 @@ fn decide_publish(
     }
     let mut keep: Vec<Vec<u8>> = replaced.clone();
     let mut theirs = match stored {
-        None | Some(Stored::Absent) => return Publish { bytes: Some(queued), keep },
+        None | Some(Stored::Absent) => return Publish { bytes: Some(queued), keep, keep_stored: false },
         Some(Stored::Torn) => {
             log::warn!("local-first: {label}: what is stored did not read whole; publishing this tab's copy");
-            return Publish { bytes: Some(queued), keep };
+            return Publish { bytes: Some(queued), keep, keep_stored: true };
         }
         Some(Stored::Whole(doc)) => match load_stored(&doc) {
             Some(theirs) => theirs,
             None => {
-                log::warn!("local-first: {label}: what is stored does not load; keeping it aside");
-                keep.push(doc.snapshot);
-                return Publish { bytes: Some(queued), keep };
+                log::warn!("local-first: {label}: what is stored does not load");
+                return Publish { bytes: Some(queued), keep, keep_stored: true };
             }
         },
     };
@@ -614,7 +613,7 @@ fn decide_publish(
     // under the `SET_ASIDE` the replacement just recorded, so its changes built on what
     // the server refused are carried over by content ([`carry_stored`]) or kept aside.
     if replace && (within(&queued, &mut theirs) || replaced.iter().any(|r| within(r, &mut theirs))) {
-        return Publish { bytes: Some(queued), keep };
+        return Publish { bytes: Some(queued), keep, keep_stored: false };
     }
     let set_aside = SET_ASIDE.with(|s| s.borrow().get(label).cloned().unwrap_or_default());
     let (merge, bytes) = match merge_into_open(label, &mut theirs, &set_aside, decided) {
@@ -631,7 +630,7 @@ fn decide_publish(
                 }
                 (merge, copy.save())
             }
-            Err(_) => return Publish { bytes: Some(queued), keep },
+            Err(_) => return Publish { bytes: Some(queued), keep, keep_stored: false },
         },
     };
     match merge {
@@ -650,7 +649,7 @@ fn decide_publish(
             }
         }
     }
-    Publish { bytes: Some(bytes), keep }
+    Publish { bytes: Some(bytes), keep, keep_stored: false }
 }
 
 /// Whether the copy `ours` (bytes) already holds everything of `theirs`, by history or by
@@ -1745,6 +1744,10 @@ fn rescue_from(
     if let Err(e) = plotweb_crdt::project::link_defaults::carry(base_project, ours, &mut fresh) {
         log::warn!("local-first: rescue: new links' defaults were not carried: {e}");
     }
+    // Whether each manuscript is spellchecked, the same way.
+    if let Err(e) = plotweb_crdt::project::spellcheck::carry(base_project, ours, &mut fresh) {
+        log::warn!("local-first: rescue: the spellcheck switches were not carried: {e}");
+    }
     Ok(Rescue { project: fresh, dropped, structure })
 }
 
@@ -2065,6 +2068,8 @@ pub(crate) fn open_page(book_id: &str, store: AppStore) -> u64 {
         HELD.with(|h| *h.borrow_mut() = held);
         store.current_book.set(None);
         store.binder.set(None);
+        store.text_presets.set(Default::default());
+        store.spelling.set(Default::default());
         store.opened.set(None);
         store.no_storage.set(false);
         store.structure_notice.set(None);
@@ -2099,6 +2104,8 @@ pub(crate) fn forget_account(store: AppStore) {
     rinch_core::untracked(|| {
         store.current_book.set(None);
         store.binder.set(None);
+        store.text_presets.set(Default::default());
+        store.spelling.set(Default::default());
         store.opened.set(None);
         store.no_storage.set(false);
         store.structure_notice.set(None);
@@ -2122,6 +2129,107 @@ pub(crate) fn reopen_held(book_id: &str, store: AppStore) -> bool {
     shown(crate::open_page::current());
     project(store);
     true
+}
+
+/// Whether the page now open shows `book_id`'s project already.
+pub(crate) fn opened_here(book_id: &str) -> bool {
+    structure_of(book_id) == Some(Structure::Project) && SHOWN.with(Cell::get) == crate::open_page::current()
+}
+
+/// The server cannot be reached and `book_id` is not open: open the project this device
+/// stores, as the server last described it to this account. `opened` hears that record once
+/// it is; nothing is called, or shown, if this device has not both, or the server answers
+/// first. Editable as the record says; every other rule of an open project holds.
+pub(crate) fn open_stored(book_id: &str, store: AppStore, opened: impl FnOnce(&Book) + 'static) {
+    let page = crate::open_page::current();
+    let Some(account) = crate::account::current() else { return };
+    if opened_here(book_id) || !crate::client_id::speaks_projects() {
+        return;
+    }
+    let book_id = book_id.to_string();
+    let doc_id = format!("project:{book_id}");
+    spawn(async move {
+        let book = match crate::local_store::remembered_book(&account, &book_id).await {
+            Ok(Some(book)) if book.model.is_project() => book,
+            Ok(_) => return,
+            Err(e) => {
+                log::warn!("local-first project: {doc_id}: its record does not read: {e}");
+                return;
+            }
+        };
+        let words = crate::local_store::remembered_words(&book_id).await.unwrap_or_default();
+        let ds = match DocStore::open(&doc_id).await {
+            Ok(ds) => ds,
+            Err(e) => {
+                log::warn!("local-first project: open {doc_id}: {e}");
+                return;
+            }
+        };
+        crate::unstored::restore(&ds).await;
+        let local = stored_project(&ds).await;
+        let still = crate::open_page::is_current(page)
+            && crate::account::current().as_deref() == Some(account.as_str())
+            // The server answered meanwhile, or an earlier attempt opened it.
+            && rinch_core::untracked(|| store.current_book.get().is_none())
+            && !opened_here(&book_id);
+        if !still {
+            return;
+        }
+        // As at any open ([`enter_project`]): the newer copy this tab owes the store, else
+        // the stored one.
+        let owed = unsettled(&doc_id).and_then(|(persister, owed)| Some((persister, Project::load(&owed.bytes).ok()?)));
+        let (persister, project) = match (owed, local) {
+            (Some((persister, project)), _) => (persister, project),
+            (None, Ok(Some(mut project))) => (Persister::opened(ds, &mut project), project),
+            (None, Ok(None)) => return,
+            (None, Err(e)) => {
+                log::warn!("local-first project: load {doc_id}: {e}");
+                return;
+            }
+        };
+        log::info!("local-first project: {doc_id}: opened from this device");
+        crate::sync::note_cutover(&book_id, book.cutover, store);
+        crate::sync::note_model(&book_id, true);
+        store.current_book.set(Some(book.clone()));
+        store.word_counts.set(words);
+        count_unsent_bodies(&book_id, store);
+        open_project(book_id, project, persister, Vec::new(), page, store);
+        opened(&book);
+    });
+}
+
+/// The server answered for a project this page shows already, opened from this device: what
+/// it knows beside the project's document (`book`, texts for Find, counts). The project
+/// itself goes on as it is, and syncs.
+pub(crate) fn caught_up(book: Book, store: AppStore) {
+    let book_id = book.id.clone();
+    crate::sync::note_model(&book_id, book.model.is_project());
+    remember(&book);
+    store.current_book.set(Some(book));
+    load_tree_extras(&book_id, store);
+    project(store);
+}
+
+/// Keep the server's record of `book` for a start without the server ([`open_stored`]).
+pub(crate) fn remember(book: &Book) {
+    let Some(account) = crate::account::current().filter(|_| book.model.is_project()) else { return };
+    let book = book.clone();
+    spawn(async move {
+        if let Err(e) = crate::local_store::remember_book(&account, &book).await {
+            log::warn!("local-first project: could not keep the record of {}: {e}", book.id);
+        }
+    });
+}
+
+/// `book_id` is not this account's any more, says the server: it is not opened from this
+/// device either. What is stored of it stays.
+pub(crate) fn forget_record(book_id: &str) {
+    let book_id = book_id.to_string();
+    spawn(async move {
+        if let Err(e) = crate::local_store::forget_book(&book_id).await {
+            log::warn!("local-first project: could not forget the record of {book_id}: {e}");
+        }
+    });
 }
 
 /// [`BOOK`] is page `page`'s content from here on.
@@ -2318,16 +2426,16 @@ async fn after_replay(
                 .publish_with(None, |stored| {
                     let now = match stored {
                         Some(Stored::Whole(now)) => crate::stored_merge::load_stored(&now),
-                        Some(Stored::Absent) | None => return Publish { bytes: Some(replacement), keep: Vec::new() },
+                        Some(Stored::Absent) | None => return Publish { bytes: Some(replacement), keep: Vec::new(), keep_stored: false },
                         Some(Stored::Torn) => None,
                     };
                     match now {
                         Some(now) if legacy_copy_after_replay(&now, marker.as_deref()) == LegacyCopy::Spent => {
-                            Publish { bytes: Some(replacement), keep: Vec::new() }
+                            Publish { bytes: Some(replacement), keep: Vec::new(), keep_stored: false }
                         }
                         now => {
                             *instead.borrow_mut() = Some(now);
-                            Publish { bytes: None, keep: Vec::new() }
+                            Publish { bytes: None, keep: Vec::new(), keep_stored: false }
                         }
                     }
                 })
@@ -2947,6 +3055,12 @@ pub fn project(store: AppStore) {
         if store.binder.with(|b| b.is_some()) {
             store.binder.set(None);
         }
+        if store.text_presets.with(|p| !p.is_empty()) {
+            store.text_presets.set(Default::default());
+        }
+        if store.spelling.with(|s| *s != Default::default()) {
+            store.spelling.set(Default::default());
+        }
         project_chapters(store);
         project_notes(store);
     }
@@ -3019,6 +3133,15 @@ fn project_tree(store: AppStore) -> bool {
             let bid = state.book_id.clone();
             crate::local_store::spawn(async move { all_sections_once(&bid, store) });
         }
+        let presets = plotweb_crdt::project::presets::looks(project);
+        if store.text_presets.with(|p| *p != presets) {
+            store.text_presets.set(presets);
+        }
+        // For a book without a binder too: its editors read the switch.
+        let spelling = crate::binder_model::Spelling::of(project, &view);
+        if store.spelling.with(|s| *s != spelling) {
+            store.spelling.set(spelling);
+        }
         let view = on.then_some(view);
         if store.binder.with(|b| *b != view) {
             store.binder.set(view);
@@ -3060,24 +3183,28 @@ pub(crate) fn node_as_chapter(book_id: &str, id: &str) -> Option<Chapter> {
 pub(crate) fn node_as_note(book_id: &str, id: &str) -> Option<Note> {
     with_open_project(book_id, |p| {
         let tree = p.tree();
-        let record = tree.record(id).filter(|_| tree.is_live(id))?;
-        Some(Note {
-            id: id.to_string(),
-            book_id: book_id.to_string(),
-            title: record.title.clone(),
-            content: String::new(),
-            color: record.facets.color.clone(),
-            created_at: String::new(),
-            updated_at: String::new(),
-            span: record.facets.span.clone(),
-            relative: record.facets.relative.clone(),
-            is_entity: record.facets.entity,
-            event_parent: record.facets.event_parent.clone(),
-            pinned: record.facets.pinned,
-            links: record.facets.links.clone().unwrap_or_default(),
-        })
+        tree.record(id).filter(|_| tree.is_live(id)).map(|record| record_as_note(book_id, record))
     })
     .flatten()
+}
+
+/// A node's record as the note it is: what the structure holds of it, never its text.
+pub(crate) fn record_as_note(book_id: &str, record: &plotweb_common::tree::NodeRecord) -> Note {
+    Note {
+        id: record.id.0.clone(),
+        book_id: book_id.to_string(),
+        title: record.title.clone(),
+        content: String::new(),
+        color: record.facets.color.clone(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        span: record.facets.span.clone(),
+        relative: record.facets.relative.clone(),
+        is_entity: record.facets.entity,
+        event_parent: record.facets.event_parent.clone(),
+        pinned: record.facets.pinned,
+        links: record.facets.links.clone().unwrap_or_default(),
+    }
 }
 
 /// Add the sections REST serves (`/sections`: nested ones included) to the open book's
@@ -3141,6 +3268,7 @@ pub(crate) fn fresh_rest_sections(book_id: &str, sections: Vec<Chapter>) {
 /// A second manuscript that turns up later is fetched then ([`all_sections_once`]).
 pub(crate) fn load_tree_extras(book_id: &str, store: AppStore) {
     store.word_counts.set(Default::default());
+    count_unsent_bodies(book_id, store);
     store.sections.set(Vec::new());
     let bid = book_id.to_string();
     let several = store
@@ -3164,11 +3292,41 @@ pub(crate) fn load_tree_extras(book_id: &str, store: AppStore) {
         if let Ok(counts) = r
             && store.current_book.get().is_some_and(|b| b.id == bid)
         {
+            let (book_id, kept) = (bid.clone(), counts.clone());
+            spawn(async move {
+                if let Err(e) = crate::local_store::remember_words(&book_id, &kept).await {
+                    log::warn!("local-first project: could not keep the word counts of {book_id}: {e}");
+                }
+            });
             store.word_counts.update(|w| {
                 for (doc, n) in counts {
                     w.entry(doc).or_insert(n);
                 }
             });
+        }
+    });
+}
+
+/// The bodies of `book_id` this device holds unsent edits of: their words as stored here,
+/// which the server's counts do not know of. Only those are read, once per opening (few, and
+/// most often none); an open one is counted by its editor.
+fn count_unsent_bodies(book_id: &str, store: AppStore) {
+    let (bid, page) = (book_id.to_string(), crate::open_page::current());
+    spawn(async move {
+        let unsent = crate::sync::stored_unsent_among(&bid, |label| {
+            !label.starts_with("project:") && !label.starts_with("book:")
+        });
+        for doc in unsent.await.unwrap_or_default() {
+            let Ok(Some(text)) = crate::local_store::stored_body_content(&doc).await else { continue };
+            if !crate::open_page::is_current(page) {
+                return;
+            }
+            let Some(words) = crate::pages::editor_utils::content_word_count(&text) else { continue };
+            if !crate::local_store::body_is_bound(&doc) && store.word_counts.with(|w| w.get(&doc) != Some(&words)) {
+                store.word_counts.update(|w| {
+                    w.insert(doc, words);
+                });
+            }
         }
     });
 }
@@ -3270,10 +3428,61 @@ fn replace_sections(rest: &mut Vec<Chapter>, sections: Vec<Chapter>) {
 
 fn merge_sections(rest: &mut Vec<Chapter>, sections: Vec<Chapter>) {
     for section in sections {
-        if !rest.iter().any(|c| c.id == section.id) {
-            rest.push(section);
+        match rest.iter_mut().find(|c| c.id == section.id) {
+            // Known from this device alone so far ([`texts_from_device`]): it has no dates.
+            Some(row) if row.created_at.is_empty() => *row = section,
+            Some(_) => {}
+            None => rest.push(section),
         }
     }
+}
+
+/// Take the text of every section from what this device stores of it, then call `done`: for
+/// Find, which reads all of them. The page's own rows hold what the server had when the
+/// project was opened: not what was written or came in since, and nothing at all of a
+/// project opened without the server. A text stored nowhere here keeps the row it has
+/// ([`text_unknown`]).
+pub(crate) fn texts_from_device(book_id: &str, store: AppStore, done: impl FnOnce() + 'static) {
+    let (book_id, page) = (book_id.to_string(), crate::open_page::current());
+    let wanted: Vec<(Chapter, String)> = rinch_core::untracked(|| store.chapters.get())
+        .into_iter()
+        .filter_map(|c| named_body(&book_id, &c.id).map(|doc| (c, doc)))
+        .collect();
+    spawn(async move {
+        let mut found = Vec::new();
+        for (row, doc) in wanted {
+            // One in an editor is read there.
+            if crate::local_store::body_is_bound(&doc) {
+                continue;
+            }
+            match crate::local_store::stored_body_content(&doc).await {
+                Ok(Some(text)) if text != row.content => found.push(Chapter { content: text, ..row }),
+                Ok(_) => {}
+                Err(e) => log::warn!("local-first project: could not read {doc} to search it: {e}"),
+            }
+            if !crate::open_page::is_current(page) {
+                return;
+            }
+        }
+        if !found.is_empty() {
+            rest_chapters(&book_id, |rest| {
+                for row in found {
+                    match rest.iter_mut().find(|c| c.id == row.id) {
+                        Some(c) => c.content = row.content,
+                        None => rest.push(row),
+                    }
+                }
+            });
+            project(store);
+        }
+        done();
+    });
+}
+
+/// Whether `chapter`'s row holds no text because none is known here, not because it is
+/// empty: it comes from the project's document alone, which names a text for it.
+pub(crate) fn text_unknown(book_id: &str, chapter: &Chapter) -> bool {
+    chapter.content.is_empty() && chapter.created_at.is_empty() && named_body(book_id, &chapter.id).is_some()
 }
 
 thread_local! {
@@ -3823,6 +4032,11 @@ mod tests {
         merge_sections(&mut rest, vec![with("c1", "server"), with("s1", "scene")]);
         assert_eq!(rest[0].content, "typed");
         assert_eq!(rest.len(), 2);
+        // One known from this device alone has no dates, nor any text but what Find read: the
+        // server's row takes its place.
+        let mut rest = vec![Chapter { created_at: String::new(), ..with("c1", "") }];
+        merge_sections(&mut rest, vec![with("c1", "server")]);
+        assert_eq!((rest.len(), rest[0].content.as_str(), rest[0].created_at.is_empty()), (1, "server", false));
     }
 
     fn chapter(id: &str, title: &str, order: i64) -> Chapter {
@@ -4739,16 +4953,52 @@ mod tests {
     /// What a manuscript's new links start from outlives a 409 too.
     #[test]
     fn a_409_carries_what_new_links_start_from() {
-        use plotweb_common::link_defaults::LinkDefaults;
+        use plotweb_common::link_defaults::{LinkDefaults, StartLimit};
         use plotweb_crdt::project::{link_defaults, native};
         let mut server = sample_project();
         let root = server.manuscripts().into_keys().next().unwrap().0;
         let mut ours = Project::load(&server.save()).unwrap();
-        let want = LinkDefaults { limit: Some(3), pinned: true };
+        let want = LinkDefaults { limit: StartLimit::First(3), pinned: true };
         ours.change(|p| link_defaults::set(p, &root, &want)).unwrap();
         native::apply(&mut ours, |p| native::add_chapter(p, "c-new", "New")).unwrap();
         let got = rescue(&ours, server, &["c-new".to_string()].into()).unwrap_or_else(|e| panic!("{e}")).project;
         assert_eq!(link_defaults::defaults(&got, &root), want);
+    }
+
+    /// And a manuscript's spellcheck switch.
+    #[test]
+    fn a_409_carries_the_spellcheck_switch() {
+        use plotweb_crdt::project::{native, spellcheck};
+        let mut server = sample_project();
+        let root = server.manuscripts().into_keys().next().unwrap().0;
+        let mut ours = Project::load(&server.save()).unwrap();
+        ours.change(|p| spellcheck::set(p, &root, false)).unwrap();
+        native::apply(&mut ours, |p| native::add_chapter(p, "c-new", "New")).unwrap();
+        let got = rescue(&ours, server, &["c-new".to_string()].into()).unwrap_or_else(|e| panic!("{e}")).project;
+        assert!(!spellcheck::on(&got, &root));
+    }
+
+    /// The project's text presets, which nothing in this build edits, are the server's after a
+    /// 409: one made or changed there meanwhile stays, and none is dropped.
+    #[test]
+    fn a_409_leaves_the_text_presets_as_the_server_has_them() {
+        use plotweb_common::text_preset::{Look, Preset};
+        use plotweb_crdt::project::{native, presets};
+        let preset = |id: &str, font: &str| Preset {
+            id: id.into(),
+            name: id.into(),
+            look: Look { font: Some(font.into()), size: None },
+            order: 0,
+        };
+        let mut server = sample_project();
+        server.change(|p| presets::set(p, &preset("letter", "Lora"))).unwrap();
+        let mut ours = Project::load(&server.save()).unwrap();
+        native::apply(&mut ours, |p| native::add_chapter(p, "c-new", "New")).unwrap();
+        server.change(|p| presets::set(p, &preset("letter", "Karla"))).unwrap();
+        server.change(|p| presets::set(p, &preset("log", "Arvo"))).unwrap();
+        let want = presets::list(&server);
+        let got = rescue(&ours, server, &["c-new".to_string()].into()).unwrap_or_else(|e| panic!("{e}")).project;
+        assert_eq!(presets::list(&got), want);
     }
 
     /// Natively a replacement's publish (and its keep, which asks the open book for the
@@ -5155,6 +5405,30 @@ mod tests {
         crate::unstored::keep_now();
         assert!(crate::unstored::entries_for_test().is_empty(), "nothing is waiting");
         BOOK.with(|b| *b.borrow_mut() = None);
+    }
+
+    /// A stored project that does not open here is kept as it is before this tab's is
+    /// published over it, once; not when nothing in it was unsent (the server has it).
+    #[test]
+    fn a_stored_project_that_does_not_open_is_kept_before_it_is_replaced() {
+        for (unsent, copies) in [(true, 1), (false, 0)] {
+            let (_dir, store, ds) = new_store();
+            let (_, mut device) = server_and_device();
+            block_on(ds.publish_snapshot(b"not a document")).unwrap();
+            if unsent {
+                block_on(crate::local_store::remember_unsent_in(&store, "project:b", "b")).unwrap();
+            }
+            let persister = Persister::opened(ds.clone(), &mut device);
+            persister.persist_project(&mut device);
+            persister.persist_project(&mut device);
+            assert!(block_on(stored_project(&ds)).unwrap().is_some());
+            let kept = block_on(crate::local_store::rescued_copies_in(&store)).unwrap();
+            assert_eq!(kept.len(), copies, "unsent: {unsent}");
+            for (doc, slot) in kept {
+                let copy = block_on(crate::local_store::read_rescued_copy_in(&store, &doc, &slot)).unwrap().unwrap();
+                assert_eq!(copy.snapshot, b"not a document");
+            }
+        }
     }
 
     /// The copy the changes were made on was replaced (a 409 met by another tab): only what

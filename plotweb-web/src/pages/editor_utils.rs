@@ -133,21 +133,26 @@ pub fn editor_content_json(handle: &EditorHandle) -> Option<String> {
 /// reader, the history preview).
 ///
 /// New content is `DocNode` JSON (the editor's durable save shape): deserialize
-/// it against the starter-kit schema and project it with `node_to_html` — the
+/// it against the schema of our texts (`plotweb_text`) and project it with `node_to_html` — the
 /// same HTML the editor renders. Legacy content (chapter Markdown / note HTML)
-/// falls back to `markdown_to_html`. Callers still pass the result through
-/// [`sanitize_html`] before injecting it into the DOM.
+/// falls back to `markdown_to_html`. What goes into the DOM is [`content_to_show`].
 pub fn content_to_display_html(content: &str) -> String {
     let trimmed = content.trim_start();
     if trimmed.starts_with('{') {
         if let Ok(docnode) = serde_json::from_str::<DocNode>(trimmed) {
-            let schema = rinch_editor_core::Schema::starter_kit();
-            if let Ok(node) = schema.node_from_doc(&docnode) {
+            if let Ok(node) = plotweb_text::schema().node_from_doc(&docnode) {
                 return rinch_editor_core::serialize::node_to_html(&node);
             }
         }
     }
     markdown_to_html(content)
+}
+
+/// Stored content made ready for `set_inner_html` ([`content_to_display_html`], sanitized),
+/// the text presets it names known to [`crate::fonts`].
+pub fn content_to_show(content: &str) -> String {
+    crate::fonts::text_names(plotweb_common::text_preset::named_in(content));
+    html_to_show(&content_to_display_html(content))
 }
 
 /// Count words in the editor's current document (whitespace-separated words across
@@ -157,6 +162,11 @@ pub fn editor_word_count(handle: &EditorHandle) -> u64 {
         Ok(docnode) => count_docnode_words(&docnode),
         Err(_) => 0,
     }
+}
+
+/// The words of a body as it is stored and sent: the `DocNode` JSON the editor saves.
+pub fn content_word_count(content: &str) -> Option<u64> {
+    serde_json::from_str::<DocNode>(content).ok().map(|doc| count_docnode_words(&doc))
 }
 
 fn count_docnode_words(node: &DocNode) -> u64 {
@@ -438,38 +448,23 @@ pub const EDITOR_CSS: &str = r#"
     background: var(--pw-hairline);
 }
 
-/* The Typography pane's switch row — the same left-aligned block the font and
-   spacing grids sit in, without the two-column grid they need. */
-.typo-switch-row {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-
 .editor-layout {
     display: flex;
     flex-direction: column;
     height: 100%;
 }
 
+.header-row { display: flex; align-items: flex-start; }
+.header-row > .editor-topbar { flex: 1; min-width: 0; }
+.header-row > .feedback-button { margin-top: 13px; }
 .editor-topbar {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 8px 20px;
-    border-bottom: 1px solid var(--rinch-color-border);
-    background: var(--pw-color-deep);
-    flex-shrink: 0;
-    overflow: hidden;
-    /* `max-height` is a fixed value (not `none`), comfortably above the row's
-       resting content height, purely so it has something numeric to animate
-       from/to — see the "Chrome collapse while typing" block below for why. */
-    max-height: 64px;
-    transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        max-height var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        padding var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        border-bottom-width var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
+    align-items: flex-start;
+    gap: 0 24px;
+    padding: 8px 12px 8px 20px;
 }
+.editor-topbar.has-card { padding-bottom: 5px; }
+.editor-topbar.card-below { flex-direction: column; align-items: stretch; }
 
 .editor-topbar-left {
     display: flex;
@@ -480,26 +475,24 @@ pub const EDITOR_CSS: &str = r#"
        longer chapter title. */
     flex: 1;
     min-width: 0;
+    min-height: 34px;
 }
+.card-below > .editor-topbar-left { flex: none; }
 
 .toolbar {
     display: flex;
     flex-direction: row;
     align-items: center;
     gap: 2px;
-    padding: 6px 20px;
-    border-bottom: 1px solid var(--rinch-color-border);
-    background: var(--pw-color-deep);
-    flex-shrink: 0;
+    padding: 6px 12px 6px 20px;
     overflow-x: auto;
     overflow-y: hidden;
-    /* Fixed, not `none` — same reasoning as `.editor-topbar` above. */
-    max-height: 52px;
-    transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        max-height var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        padding var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        border-bottom-width var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
 }
+
+/* The scene's toolbar and, at its right end, what does not scroll or wrap with it. */
+.toolbar-row { display: flex; align-items: center; }
+.toolbar-row > .toolbar { flex: 1; min-width: 0; }
+.feedback-button { flex: none; display: flex; padding: 0 6px; }
 
 .toolbar-separator {
     width: 1px;
@@ -542,8 +535,13 @@ pub const EDITOR_CSS: &str = r#"
     text-indent: 0;
 }
 
+/* The text, with what is said under it, and the feedback rail beside both, to the bottom. */
+.editor-row { display: flex; flex: 1; min-height: 0; overflow: hidden; position: relative; }
+.editor-text { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+
 .editor-scroll {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
     background: var(--rinch-color-body);
@@ -715,12 +713,7 @@ pub const EDITOR_CSS: &str = r#"
     border-radius: 2px;
 }
 
-/* Word count + save state (task 5): a quiet strip under the prose, inside
-   `.editor-scroll` so it scrolls with the page rather than pinning itself over
-   the text — the mockup's version is `position: absolute` over the canvas,
-   but this editor's content can be taller than the viewport (unlike the
-   mockup's static sample), so an overlaid footer would sit on top of prose
-   rather than below it. It still fades with the rest of the chrome. */
+/* Word count and save state: a quiet strip under the prose, as wide as it. */
 /* `width: 100%` matters: as a flex item this box otherwise shrinks to its
    content, so `max-width` never binds and the two readings huddle together
    mid-column instead of sitting at the ends of the measure they annotate. */
@@ -733,7 +726,6 @@ pub const EDITOR_CSS: &str = r#"
     max-width: var(--pw-measure);
     margin: 0 auto;
     padding: 4px 48px 24px;
-    transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
 }
 
 .editor-word-count {
@@ -785,74 +777,6 @@ pub const EDITOR_CSS: &str = r#"
     font-weight: 400;
 }
 
-/* ── Chrome collapse while typing ────────────────────────────────────
-   `.editor-layout.is-writing` is set for as long as the author is actively
-   typing (see `editor_writing` in book/mod.rs — driven by `EditorHandle::
-   on_change`, the only cross-platform "an edit happened" signal available;
-   there is no DOM `keydown` to hang this on since `#editor-main` isn't
-   `contenteditable`) *and* the per-device "Fade chrome while writing" switch
-   (Typography pane, `crate::chrome_settings`) is on — off, and this class
-   never gets set in the first place.
-   On desktop the topbar and toolbar shrink to zero height (`max-height`, padding and
-   border-bottom-width all animate to 0 together, mirroring how the sidebar
-   collapses width over in book/css.rs) rather than just fading in place, so
-   the prose reclaims the vertical space instead of leaving a blank strip.
-   `overflow: hidden` (set on the resting rule, above) clips each row as it
-   shrinks; their content doesn't reflow during the animation because nothing
-   about their *width* changes, only height, so the fixed `max-height` chosen
-   above is just a number to animate against, not a real constraint on
-   resting content. Both also fade with opacity + `pointer-events: none`, so a
-   row that hasn't finished collapsing yet is inert immediately rather than
-   for the extra instant color/border corners need. The footer is deliberately
-   left out of this — word count and save state are exactly what you still
-   want visible mid-sentence, so it stays fully opaque and clickable the whole
-   time. On desktop the feedback rail collapses to zero width (in step with
-   the `.book-sidebar` collapse over in book/css.rs) for the same "reclaim the
-   space" reason; its inner content gets a min-width floor below so it can't
-   reflow mid-collapse, with `overflow: hidden` on the rail clipping the
-   now-too-wide children. Mobile's bottom-sheet rail keeps the older
-   opacity-only treatment (see the ≤768px block below) since it's summoned
-   deliberately rather than being ambient chrome.
-   `prefers-reduced-motion` (see app_shell.rs) already zeroes every transition
-   duration site-wide, so collapse/return is instant rather than animated for
-   users who asked for that. */
-.editor-layout.is-writing .editor-topbar,
-.editor-layout.is-writing .toolbar {
-    opacity: 0;
-    pointer-events: none;
-}
-/* Height collapse is desktop-only: on a phone the prose jumping up under the
-   on-screen keyboard is worse than a faded strip, so ≤768px keeps fade-only. */
-@media (min-width: 769px) {
-    .editor-layout.is-writing .editor-topbar,
-    .editor-layout.is-writing .toolbar {
-        max-height: 0;
-        padding-top: 0;
-        padding-bottom: 0;
-        border-bottom-width: 0;
-    }
-}
-
-@media (min-width: 769px) {
-    .editor-feedback-sidebar {
-        transition: width var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-            min-width var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-            border-left-width var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-            opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
-    }
-    .editor-feedback-sidebar > div {
-        min-width: 300px;
-        flex-shrink: 0;
-    }
-    .editor-layout.is-writing .editor-feedback-sidebar {
-        width: 0;
-        min-width: 0;
-        border-left-width: 0;
-        opacity: 0;
-        pointer-events: none;
-    }
-}
-
 @media (max-width: 768px) {
     .editor-content {
         padding: 16px;
@@ -862,15 +786,6 @@ pub const EDITOR_CSS: &str = r#"
     }
     .toolbar {
         padding: 6px 12px;
-    }
-    /* On the bottom-sheet layout the rail is opened deliberately (tap the
-       header icon) rather than being ambient chrome — collapsing it while
-       typing would be surprising on a surface the reader had to explicitly
-       summon, and mobile has no persistent mouse to bring it back with a
-       pointer move. */
-    .editor-layout.is-writing .editor-feedback-sidebar {
-        opacity: 1;
-        pointer-events: auto;
     }
 }
 "#;
@@ -914,7 +829,7 @@ pub fn toolbar_button(icon: TablerIcon, name: &str, key: &str, on_click: impl Fn
 /// Drawn as an `ActionIcon` is, but one element for good: with a reactive `variant` the
 /// component is drawn again as a fresh button whenever it lights up, and a button used from
 /// the keyboard took the keyboard with it as it went.
-fn fmt_button(
+pub(super) fn fmt_button(
     __scope: &mut RenderScope,
     icon: TablerIcon,
     name: &'static str,
@@ -979,9 +894,7 @@ fn type_on(handle: &EditorHandle, bar: Signal<Option<NodeHandle>>) {
 /// `query_caret_position` is driven from the *model's* byte offset instead, which is
 /// why it works where the browser's does not.
 ///
-/// So this toolbar fades with the rest of the chrome on the typing-collapse
-/// (`is-writing`, see EDITOR_CSS) rather than disappearing only when there's a
-/// selection.
+/// So this toolbar is a row of its own, which the author can collapse (`book::bars`).
 pub fn editor_toolbar(
     __scope: &mut RenderScope,
     handle: EditorHandle,
@@ -1217,7 +1130,7 @@ fn insert_image_via_picker(handle: EditorHandle, book_id: &str, on_edit: impl Fn
                     }
                 }
                 Err(e) => {
-                    web_sys::console::error_1(&format!("Image upload failed: {}", e.message).into());
+                    crate::local_book::notice(e.after("The picture was not added."));
                 }
             }
         });
@@ -1231,136 +1144,7 @@ fn insert_image_via_picker(handle: EditorHandle, book_id: &str, on_edit: impl Fn
     input.click();
 }
 
-/// Allowlist of element tag names (lowercase) permitted in rendered prose.
-/// Anything not in this list is unwrapped/removed by `sanitize_html`.
-/// Web-only: the native `sanitize_html` passes through (no JS engine to guard).
-#[cfg(target_arch = "wasm32")]
-const ALLOWED_TAGS: &[&str] = &[
-    "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote",
-    "hr", "br", "strong", "b", "em", "i", "code", "s", "del", "u", "mark",
-    "ins", "sub", "sup", "a", "img", "span", "div",
-];
-
-/// Sanitize untrusted HTML produced from user prose before it is injected via
-/// `set_inner_html`. `markdown_to_html` only converts a handful of inline markers
-/// and copies the rest of the prose verbatim, so a literal `<img onerror=...>` or
-/// `<script>` in the source would otherwise become live DOM (self-XSS).
-///
-/// Strategy: parse the HTML into a DETACHED element (never connected to the live
-/// document, so no scripts run / no resources load), walk the resulting DOM tree,
-/// drop disallowed elements (unwrapping their text children so prose survives),
-/// and strip dangerous attributes (`on*` handlers, `javascript:` URLs). The
-/// cleaned element's innerHTML is returned.
-///
-/// # Why this is web-only (see the native branch below)
-///
-/// The sanitizer exists to stop `<script>`, `on*=` handlers and `javascript:`
-/// URLs — smuggled in via a legacy note's pasted HTML — from becoming live DOM.
-/// Every one of those vectors needs a JavaScript engine to fire. The native
-/// build has none: rinch-dom's `set_inner_html` runs `html_parser::parse_html_string`
-/// and builds a *widget* tree, so an `on*` attribute is only ever stored as an
-/// inert string in the node's attribute map (`dom_document_impl.rs::set_attribute`)
-/// and nothing in the event system ever reads it — native handlers come solely
-/// from Rust callbacks registered through `register_handler`. A `<script>` tag
-/// is likewise just a node whose text is never executed (and which is laid out
-/// `display: none`). So the XSS this guards against is strictly a *web* concern.
-///
-/// Therefore: on web, sanitize exactly as before; on native, pass through. The
-/// alternative — the old behavior of returning `String::new()` off-wasm — rendered
-/// the reader blank, which is strictly worse than rendering the author's own prose.
-#[cfg(target_arch = "wasm32")]
-pub fn sanitize_html(raw: &str) -> String {
-    let doc = match crate::platform::window().and_then(|w| w.document()) {
-        Some(d) => d,
-        None => return String::new(),
-    };
-    let container = match doc.create_element("div") {
-        Ok(el) => el,
-        Err(_) => return String::new(),
-    };
-    // Setting innerHTML on a detached element parses but does NOT execute scripts
-    // or fetch resources.
-    container.set_inner_html(raw);
-
-    sanitize_node(&container);
-
-    container.inner_html()
-}
-
-/// Native pass-through: there is no JS engine to sanitize *against*.
-///
-/// rinch-dom parses this HTML into widgets; `on*` attributes are inert strings
-/// and `<script>` text is never executed, so the script/handler/`javascript:`
-/// vectors the web sanitizer strips cannot fire here. See the doc comment on the
-/// wasm version above for the full reasoning.
-///
-/// Passing through also needs no DOM: the web implementation used a detached
-/// `web_sys` div purely as an HTML *parser*, and `web_sys` is unavailable off-wasm.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn sanitize_html(raw: &str) -> String {
-    raw.to_string()
-}
-
-/// Recursively sanitize the element children of `el` in place.
-#[cfg(target_arch = "wasm32")]
-fn sanitize_node(el: &web_sys::Element) {
-    use wasm_bindgen::JsCast;
-
-    // Collect element children first; we mutate the tree as we go. Use child_nodes()
-    // (NodeList) + an ELEMENT_NODE filter to avoid needing the HtmlCollection
-    // web-sys feature. Non-element nodes (text, comments) are left untouched.
-    let child_nodes = el.child_nodes();
-    let mut nodes: Vec<web_sys::Element> = Vec::new();
-    for i in 0..child_nodes.length() {
-        if let Some(node) = child_nodes.item(i) {
-            if node.node_type() == web_sys::Node::ELEMENT_NODE {
-                if let Ok(child_el) = node.dyn_into::<web_sys::Element>() {
-                    nodes.push(child_el);
-                }
-            }
-        }
-    }
-
-    for child in nodes {
-        let tag = child.tag_name().to_lowercase();
-        if !ALLOWED_TAGS.contains(&tag.as_str()) {
-            // Disallowed element (script, iframe, svg, object, embed, style, ...).
-            // Remove it entirely. We intentionally do NOT preserve children of
-            // dangerous containers (e.g. <script> text) to avoid leaking payloads.
-            child.remove();
-            continue;
-        }
-
-        // Strip dangerous attributes on the allowed element.
-        let attrs = child.get_attribute_names();
-        let mut to_remove: Vec<String> = Vec::new();
-        for i in 0..attrs.length() {
-            if let Some(name) = attrs.get(i).as_string() {
-                let lower = name.to_lowercase();
-                if lower.starts_with("on") {
-                    to_remove.push(name);
-                    continue;
-                }
-                if lower == "href" || lower == "src" || lower == "xlink:href" {
-                    let val = child.get_attribute(&name).unwrap_or_default();
-                    let trimmed = val.trim_start().to_lowercase();
-                    if trimmed.starts_with("javascript:")
-                        || trimmed.starts_with("data:text/html")
-                        || trimmed.starts_with("vbscript:")
-                    {
-                        to_remove.push(name);
-                    }
-                }
-            }
-        }
-        for name in to_remove {
-            child.remove_attribute(&name).ok();
-        }
-
-        // Recurse into the (now attribute-cleaned) allowed element.
-        sanitize_node(&child);
-    }
-}
+pub use super::sanitize::{html_to_show, sanitize_html};
 
 #[cfg(test)]
 mod keeping_caret_tests {
@@ -1414,7 +1198,7 @@ mod text_align_tests {
     /// left where `EditorState::create` puts it — inside that paragraph — so
     /// `text_align_of` resolves the paragraph as the selection's parent.
     fn state_with_paragraph_attrs(attrs: Attrs) -> EditorState {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let para = schema
             .create_node(
                 "paragraph",

@@ -15,6 +15,7 @@ mod html;
 mod markdown;
 pub mod text;
 
+use plotweb_common::text_preset::Looks;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +127,8 @@ pub struct ExportInput {
     pub title: String,
     pub description: String,
     pub chapters: Vec<ExportChapter>,
+    /// How the text of each preset the chapters use looks ([`plotweb_common::text_preset`]).
+    pub presets: Looks,
 }
 
 /// Render `input` to `format`, returning the file bytes.
@@ -150,14 +153,14 @@ pub(crate) fn decode_entities(s: &str) -> String {
 /// Content authored by the editor is DocNode JSON (a top-level `{ … }` object);
 /// older content is legacy Markdown (chapters) / HTML (notes) plain text. We
 /// only attempt a parse when the trimmed content starts with `{` and it both
-/// deserializes and validates against the starter-kit schema — otherwise the
+/// deserializes and validates against the editor's schema — otherwise the
 /// caller treats it as legacy.
 fn parse_docnode(content: &str) -> Option<rinch_editor_core::Node> {
     if !content.trim_start().starts_with('{') {
         return None;
     }
     let doc: rinch_editor_core::serialize::DocNode = serde_json::from_str(content).ok()?;
-    let schema = rinch_editor_core::Schema::starter_kit();
+    let schema = plotweb_text::schema();
     schema.node_from_doc(&doc).ok()
 }
 
@@ -175,7 +178,20 @@ fn parse_docnode(content: &str) -> Option<rinch_editor_core::Node> {
 /// other consumer of this string (`markdown::render` via
 /// `strip_align_markers`) strips those markers back out before they reach a
 /// human.
+///
+/// Nor has Markdown text presets: their marks are left out. DOCX shows them, and gets them
+/// from [`content_to_marked_markdown`].
 pub(crate) fn content_to_markdown(content: &str) -> String {
+    let plain = plotweb_common::text_preset::without_marks(content.as_bytes());
+    match plain.as_deref().map(std::str::from_utf8) {
+        Some(Ok(plain)) => content_to_marked_markdown(plain),
+        _ => content_to_marked_markdown(content),
+    }
+}
+
+/// [`content_to_markdown`] with a passage in a text preset as an inline `<span class="…">`,
+/// for the DOCX exporter alone.
+pub(crate) fn content_to_marked_markdown(content: &str) -> String {
     match parse_docnode(content) {
         Some(node) => docnode_to_markdown_with_align_markers(&node),
         None => content.to_string(),
@@ -244,6 +260,36 @@ pub(crate) fn content_to_xhtml_fragment(content: &str) -> String {
 /// (there is no Markdown syntax for `text_align`).
 #[cfg(test)]
 pub(crate) mod test_support {
+    /// "before", then a word in each of [`looks`] ("font", "size", "both" (and bold)), one in a
+    /// preset that is not there, " after".
+    pub(crate) fn preset_paragraph_json() -> String {
+        let text = |t: &str, marks: Vec<serde_json::Value>| serde_json::json!({"type": "text", "text": t, "marks": marks});
+        let of = |id: &str| serde_json::json!({"type": "pw_preset", "attrs": {"id": id}});
+        serde_json::json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+            text("before ", vec![]),
+            text("font", vec![of("font")]),
+            text("size", vec![of("size")]),
+            text("both", vec![serde_json::json!({"type": "bold"}), of("both")]),
+            text("gone", vec![of("gone")]),
+            text(" after", vec![]),
+        ]}]})
+        .to_string()
+    }
+
+    pub(crate) fn looks() -> plotweb_common::text_preset::Looks {
+        let look = |font: Option<&str>, size: Option<&str>| plotweb_common::text_preset::Look {
+            font: font.map(str::to_string),
+            size: size.map(str::to_string),
+        };
+        [
+            ("font", look(Some("Lora"), None)),
+            ("size", look(Some("a;b"), Some("huge"))),
+            ("both", look(Some("M PLUS 1p"), Some("small"))),
+        ]
+        .map(|(id, look)| (id.to_string(), look))
+        .into()
+    }
+
     /// A one-paragraph doc whose paragraph carries `text_align: <align>`.
     /// Matches the `DocNode` wire shape (`serialize::doc_json::DocNode`):
     /// `{"type": ..., "attrs": {...}, "content": [...], "text": ..., "marks": [...]}`.
@@ -261,10 +307,19 @@ mod docnode_tests {
 
     /// Build a DocNode-JSON string (as the editor would store) from Markdown.
     fn docnode_json(md: &str) -> String {
-        let schema = rinch_editor_core::Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let node = rinch_editor_core::serialize::doc_from_markdown(&schema, md)
             .expect("markdown parses");
         serde_json::to_string(&node.to_doc().expect("to_doc")).expect("serialize")
+    }
+
+    #[test]
+    fn a_passage_in_a_preset_is_marked_in_the_epub_and_plain_in_markdown() {
+        let json = super::test_support::preset_paragraph_json();
+        assert_eq!(content_to_markdown(&json), "before fontsize**both**gone after");
+        let xhtml = content_to_xhtml_fragment(&json);
+        assert!(xhtml.contains(r#"<span class="pw-preset-font">font</span>"#), "{xhtml}");
+        assert_eq!(text::readable_text(&json, text::Legacy::Markdown), "before fontsizebothgone after");
     }
 
     #[test]
@@ -346,7 +401,7 @@ mod docnode_tests {
         // so it keeps holding if rinch's Markdown output ever changes shape.
         let source = "# Title\n\nA paragraph with **bold** and *italic*.\n\n                      - first item\n- second item\n\n                      > a quotation\n\n## Subheading\n\nClosing words.";
         let json = docnode_json(source);
-        let schema = rinch_editor_core::Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let node = schema
             .node_from_doc(&serde_json::from_str(&json).expect("json parses"))
             .expect("validates");

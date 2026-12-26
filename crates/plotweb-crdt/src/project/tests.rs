@@ -2388,6 +2388,31 @@ fn without_a_kept_copy_nothing_becomes_manuscript_text() {
 }
 
 #[test]
+fn nodes_stand_oldest_first_on_every_replica_whatever_is_done_to_them() {
+    let mut a = project();
+    let seeded = a.oldest_first();
+    assert_eq!(seeded.iter().cloned().collect::<BTreeSet<_>>(), a.node_ids());
+    let mut b = Project::load(&a.save()).unwrap();
+    let make = |p: &mut Project, name: &str| {
+        native::apply(p, |p| binder::create(p, name, name, "~notes", 0, binder::NewNode::Note)).unwrap();
+    };
+    make(&mut a, "new-z");
+    make(&mut a, "new-a");
+    make(&mut b, "other");
+    a.merge(&mut b).unwrap();
+    b.merge(&mut a).unwrap();
+    let all = a.oldest_first();
+    assert_eq!(all, b.oldest_first());
+    assert_eq!(all[..seeded.len()], seeded[..], "what was there stands first");
+    let place = |id: &str| all.iter().position(|n| n == id).unwrap();
+    assert!(place("new-z") < place("new-a"));
+    // A rename, a move and the trash leave it where it is.
+    a.set_fields(&id("new-z"), |r| r.title = "Renamed".into()).unwrap();
+    native::apply(&mut a, |p| binder::delete(p, "other")).unwrap();
+    assert_eq!(a.oldest_first(), all);
+}
+
+#[test]
 fn a_node_keeps_a_body_the_version_does_not_name() {
     let mut p = project();
     let (root_body, version) = recorded(&p);

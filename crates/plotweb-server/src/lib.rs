@@ -8,8 +8,11 @@ pub mod audit;
 pub mod auth;
 pub mod backfill;
 pub mod backup;
+pub mod beta_anchors;
+pub mod beta_delete;
 pub mod beta_downloads;
 pub mod beta_frozen;
+pub mod beta_limits;
 pub mod binder;
 pub mod checkpoint;
 pub mod client;
@@ -25,6 +28,7 @@ pub mod mcp;
 pub mod mirror;
 pub mod native;
 pub mod note_index;
+pub mod note_text;
 pub mod owners;
 pub mod projects;
 pub mod quarantine;
@@ -34,9 +38,11 @@ pub mod reconcile;
 pub mod reports;
 pub mod routes;
 pub mod schema_backup;
+pub mod session_renewal;
 pub mod shadow;
 pub mod stored_body;
 pub mod structure;
+pub mod text_marks;
 pub mod sync;
 pub mod token_auth;
 pub mod ws;
@@ -86,6 +92,8 @@ pub struct AppState {
     /// Note bodies that moved, whose notes' link index the server derives again once
     /// they are quiet (see [`note_index`]).
     pub note_index: note_index::NoteIndexQueue,
+    /// Which bodies have a passage in a text preset (see [`text_marks`]).
+    pub text_marks: text_marks::TextMarks,
     /// Whether git is still a live mirror (F5) or a frozen archive (F6), decided once at
     /// boot — see [`f6`].
     pub storage: f6::Storage,
@@ -105,6 +113,8 @@ pub struct AppState {
     pub inbox: reports::InboxAccounts,
     /// How often each beta link may make a file to download.
     pub downloads: beta_downloads::Limits,
+    /// The books whose beta links' limits are kept up as they change ([`beta_limits`]).
+    pub beta_limits: beta_limits::Watch,
 }
 
 impl AppState {
@@ -431,6 +441,7 @@ pub async fn build_state_with(
         },
         checkpoints: checkpoint::CheckpointQueue::new(),
         note_index: note_index::NoteIndexQueue::new(),
+        text_marks: text_marks::TextMarks::default(),
         storage: if frozen {
             f6::Storage::frozen(archive_root)
         } else {
@@ -442,12 +453,14 @@ pub async fn build_state_with(
         binder: binder::Binder::from_env(),
         inbox: reports::InboxAccounts::from_env(),
         downloads: beta_downloads::Limits::default(),
+        beta_limits: beta_limits::Watch::default(),
     }
 }
 
 /// The session layer (cookie-based, SQLite-backed store over the shared DB
 /// pool). Sessions persist to disk, so a signed-in user stays signed in across
 /// server restarts. `migrate()` creates the session table if it doesn't exist.
+/// The layer dates a session at its sign-in only; [`with_sessions`] renews it as it is used.
 pub async fn session_layer(pool: sqlx::SqlitePool) -> SessionManagerLayer<SqliteStore> {
     let store = SqliteStore::new(pool);
     store
@@ -456,9 +469,7 @@ pub async fn session_layer(pool: sqlx::SqlitePool) -> SessionManagerLayer<Sqlite
         .expect("failed to migrate session store");
     SessionManagerLayer::new(store)
         .with_same_site(SameSite::Lax)
-        .with_expiry(Expiry::OnInactivity(
-            tower_sessions::cookie::time::Duration::days(30),
-        ))
+        .with_expiry(Expiry::OnInactivity(session_renewal::REMEMBERED))
 }
 
 /// All `/api/*` routes plus `/health`, with state attached. No session layer and
@@ -664,6 +675,10 @@ pub fn api_router(state: AppState) -> Router {
             delete(routes::beta::delete_link),
         )
         .route(
+            "/api/books/{book_id}/beta-links/{id}/outline",
+            get(routes::beta::link_outline),
+        )
+        .route(
             "/api/books/{book_id}/feedback",
             get(routes::beta::list_book_feedback),
         )
@@ -726,6 +741,8 @@ pub fn api_router(state: AppState) -> Router {
             state.clone(),
             client_gate::rest_gate,
         ))
+        // What such a client reads has no mark it does not know.
+        .layer(axum::middleware::from_fn(text_marks::for_older_clients))
         // Every route above learns which client is asking and records its device (see
         // `client`). Before the MCP merge on purpose: the agent's bearer requests have
         // no session and no device to record.
@@ -742,14 +759,18 @@ pub fn api_router(state: AppState) -> Router {
 /// A complete, ready-to-serve router for tests: api routes + session layer, no
 /// static-file serving.
 pub async fn test_router(state: AppState) -> Router {
-    let layer = session_layer(state.db.clone()).await;
-    with_sessions(api_router(state), layer)
+    let db = state.db.clone();
+    let layer = session_layer(db.clone()).await;
+    with_sessions(api_router(state), layer, db)
 }
 
-/// `router` with sessions: the session layer, and around it the guard that keeps a stale
-/// request's answer from removing a newer session's cookie (`auth::keep_session_cookie`).
-pub fn with_sessions(router: Router, sessions: SessionManagerLayer<SqliteStore>) -> Router {
+/// `router` with sessions: the session layer, inside it the renewal of a session in use
+/// ([`session_renewal::renew`]), and around it the guard that keeps a stale request's answer
+/// from removing a newer session's cookie (`auth::keep_session_cookie`). `db` is the
+/// session store's pool.
+pub fn with_sessions(router: Router, sessions: SessionManagerLayer<SqliteStore>, db: sqlx::SqlitePool) -> Router {
     router
+        .layer(axum::middleware::from_fn_with_state(db, session_renewal::renew))
         .layer(sessions)
         .layer(axum::middleware::from_fn(auth::keep_session_cookie))
 }

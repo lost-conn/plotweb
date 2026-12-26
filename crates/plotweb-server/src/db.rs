@@ -61,6 +61,18 @@ pub async fn init_db_with(db_url: &str) -> SqlitePool {
         eprintln!("Warning: migration 009 (beta_link_downloads) failed: {e}");
     }
 
+    // Without it every beta link goes by its count (`beta_limits::of`).
+    let migration_010 = include_str!("../../../migrations/010_beta_link_limits.sql");
+    if let Err(e) = sqlx::raw_sql(migration_010).execute(&pool).await {
+        eprintln!("Warning: migration 010 (beta_link_limits) failed: {e}");
+    }
+
+    // Without it a comment's quote is searched for (`beta_anchors`).
+    let migration_011 = include_str!("../../../migrations/011_beta_feedback_anchors.sql");
+    if let Err(e) = sqlx::raw_sql(migration_011).execute(&pool).await {
+        eprintln!("Warning: migration 011 (beta_feedback_anchors) failed: {e}");
+    }
+
     pool
 }
 

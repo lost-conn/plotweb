@@ -30,6 +30,7 @@
 
 use std::collections::BTreeMap;
 
+use plotweb_common::link_defaults::StartLimit;
 use plotweb_common::tree::{
     self, Kind, MANUSCRIPTS_ROOT, ManuscriptMeta, ManuscriptSource, NodeId, NodeRecord, Tree,
 };
@@ -228,7 +229,12 @@ pub fn duplicate(
     // The draft takes the word goal, and counts toward it from nothing.
     super::goal::set(p, plan.root.as_str(), &super::goal::goal(p, plan.source.as_str()))?;
     // And what its new beta links start from (the links themselves stay with the source).
-    super::link_defaults::set(p, plan.root.as_str(), &super::link_defaults::defaults(p, plan.source.as_str()))?;
+    let mut links = super::link_defaults::defaults(p, plan.source.as_str());
+    if let StartLimit::UpTo { node, .. } = &mut links.limit {
+        *node = mapped(&plan.ids, &NodeId::from(node.as_str())).0;
+    }
+    super::link_defaults::set(p, plan.root.as_str(), &links)?;
+    super::spellcheck::set(p, plan.root.as_str(), super::spellcheck::on(p, plan.source.as_str()))?;
 
     for id in &plan.nodes {
         let record = tree.record(id.as_str()).ok_or_else(|| NativeError::Refused(SOURCE_MOVED.to_string()))?;

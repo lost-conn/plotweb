@@ -40,16 +40,11 @@ pub struct AppStore {
     /// render-side copy, local storage is the durable one, and the server holds the
     /// union across devices.
     pub user_dictionary: Signal<Vec<String>>,
-    /// Whether the chapter editor underlines misspellings, on **this device**.
-    ///
-    /// Held here so the Typography pane's switch and the editor's plugin read one
-    /// value; the durable copy is in local storage (see [`crate::spell::settings`]),
-    /// not on the account. Defaults on, and stays on until this device says
-    /// otherwise.
-    pub spellcheck_enabled: Signal<bool>,
-    /// What fades while the author writes, on this device (see
-    /// [`crate::chrome_settings`]).
-    pub chrome_fade: Signal<crate::chrome_settings::ChromeFade>,
+    /// Which manuscripts of the open project are not spellchecked (synced with it;
+    /// `binder_model::Spelling`).
+    pub spelling: Signal<crate::binder_model::Spelling>,
+    /// The bars of the book page collapsed on this device (see [`crate::chrome_settings`]).
+    pub collapsed: Signal<crate::chrome_settings::Collapsed>,
     /// Whether a project's page can show panes side by side on **this device** (phase P,
     /// P10c; see [`crate::panes_settings`]). On by default since P10f; a device that turned
     /// it off keeps it off.
@@ -82,6 +77,10 @@ pub struct AppStore {
     /// project after every local op and every merged sync round
     /// (`local_book::project`).
     pub binder: Signal<Option<crate::binder_model::BinderView>>,
+    /// How the text of each of the open project's presets looks
+    /// (`plotweb_common::text_preset`): of any project open here, its binder on or not. Empty
+    /// for a book that is none, whose texts then show as normal text.
+    pub text_presets: Signal<plotweb_common::text_preset::Looks>,
     /// The book the page has open and the document its structure is read from, set each
     /// time its view is rebuilt (`local_book::project`); `None` while it is opening.
     /// With `binder` it says whether the page shows the binder or, read-only, a plain
@@ -96,6 +95,10 @@ pub struct AppStore {
     /// The author signed out but the server could not be reached, so the session there is
     /// still open until it is (`logout`): the sign-in page says so.
     pub logout_unconfirmed: Signal<bool>,
+    /// Whether the account shown is the server's word or this device's (`crate::session`).
+    pub session: Signal<crate::session::Phase>,
+    /// Moves when the server can be reached again after it could not.
+    pub reached: Signal<u32>,
     /// The open book's included sections as the server lists them (`/sections`: nested
     /// ones too, in reading order), without their text: what a book whose project is not
     /// on this device lists beside its chapters (`pages/book/plain_list.rs`).
@@ -163,8 +166,8 @@ impl AppStore {
             rescue_text: Signal::new(None),
             open_body: Signal::new(std::collections::HashMap::new()),
             user_dictionary: Signal::new(Vec::new()),
-            spellcheck_enabled: Signal::new(true),
-            chrome_fade: Signal::new(Default::default()),
+            spelling: Signal::new(Default::default()),
+            collapsed: Signal::new(Default::default()),
             split_panes: Signal::new(true),
             editor_columns: Signal::new(false),
             sync_holds: Signal::new(Vec::new()),
@@ -173,10 +176,13 @@ impl AppStore {
             not_stored: Signal::new(Vec::new()),
             structure_notice: Signal::new(None),
             binder: Signal::new(None),
+            text_presets: Signal::new(Default::default()),
             opened: Signal::new(None),
             no_storage: Signal::new(false),
             signed_elsewhere: Signal::new(false),
             logout_unconfirmed: Signal::new(false),
+            session: Signal::new(Default::default()),
+            reached: Signal::new(0),
             sections: Signal::new(Vec::new()),
             report_draft: Signal::new(ReportDraft::default()),
             word_counts: Signal::new(std::collections::HashMap::new()),
@@ -208,6 +214,9 @@ pub enum Route {
     /// opens it (bookmarks) and is rewritten to the new path once the session is checked.
     Project(String),
     Reader(String),
+    /// Everything a beta reader has left through their link (`/read/{token}/feedback`):
+    /// over the reader's text, which stays where it was ([`Route::is_page_of`]).
+    ReaderFeedback(String),
     /// Author "preview as reader" for a book (by book_id), using the improved
     /// paginated reader without feedback/progress persistence. The second field names the
     /// manuscript (phase P, P9c; `/preview/{book}/{manuscript}`), only for a project with
@@ -237,6 +246,13 @@ impl Route {
         )
     }
 
+    /// Whether going from `other` to here stays on the page that is open: the reader's text
+    /// and everything they left on it, of one link, are one page.
+    pub fn is_page_of(&self, other: &Route) -> bool {
+        use Route::{Reader, ReaderFeedback};
+        matches!((self, other), (Reader(a) | ReaderFeedback(a), Reader(b) | ReaderFeedback(b)) if a == b)
+    }
+
     pub fn to_path(&self) -> String {
         match self {
             Route::Dashboard => "/".into(),
@@ -249,6 +265,7 @@ impl Route {
             Route::ResetPassword(token) => format!("/reset-password/{}", token),
             Route::Project(id) => format!("/project/{}", id),
             Route::Reader(token) => format!("/read/{}", token),
+            Route::ReaderFeedback(token) => format!("/read/{}/feedback", token),
             Route::ReaderPreview(book_id, ms, section) => {
                 let ms = ms.as_ref().map(|ms| format!("/{ms}")).unwrap_or_default();
                 let at = section.as_ref().map(|id| format!("?section={id}")).unwrap_or_default();
@@ -298,6 +315,8 @@ impl Route {
                 let token = &path[6..];
                 if token.is_empty() {
                     Route::Dashboard
+                } else if let Some(token) = token.strip_suffix("/feedback").filter(|t| !t.is_empty()) {
+                    Route::ReaderFeedback(token.to_string())
                 } else {
                     Route::Reader(token.to_string())
                 }
@@ -347,6 +366,19 @@ mod route_paths {
             assert_eq!(Route::from_path(&route.to_path()), route);
             assert!(route.needs_account());
         }
+    }
+
+    #[test]
+    fn a_readers_feedback_has_an_address_and_is_one_page_with_their_text() {
+        let (text, all) = (Route::Reader("t1".into()), Route::ReaderFeedback("t1".into()));
+        assert_eq!(all.to_path(), "/read/t1/feedback");
+        assert_eq!(Route::from_path("/read/t1/feedback/"), all);
+        assert_eq!(Route::from_path("/read/t1"), text);
+        assert!(!all.needs_account());
+        assert!(all.is_page_of(&text) && text.is_page_of(&all));
+        assert!(!all.is_page_of(&Route::Reader("t2".into())));
+        // Any other page is made anew, as it always was.
+        assert!(!Route::Project("p".into()).is_page_of(&Route::Project("p".into())));
     }
 
     #[test]

@@ -83,9 +83,13 @@ impl EmailService {
         let subject = format!("New feedback on \"{}\"", book_title);
         let link = project_link(&self.app_url, book_id);
         let html = format!(
-            r#"<p><strong>{reader_name}</strong> left feedback on chapter "<strong>{chapter_title}</strong>" in <em>{book_title}</em>:</p>
-<blockquote style="border-left: 3px solid #ccc; padding-left: 12px; color: #555;">{comment}</blockquote>
-<p><a href="{link}">View in PlotWeb</a></p>"#
+            r#"<p><strong>{}</strong> left feedback on chapter "<strong>{}</strong>" in <em>{}</em>:</p>
+<blockquote style="border-left: 3px solid #ccc; padding-left: 12px; color: #555;">{}</blockquote>
+<p><a href="{link}">View in PlotWeb</a></p>"#,
+            as_html(reader_name),
+            as_html(chapter_title),
+            as_html(book_title),
+            as_html(comment),
         );
         self.send_email(to, &subject, &html).await;
     }
@@ -102,9 +106,12 @@ impl EmailService {
         let subject = format!("{} replied to feedback on \"{}\"", reader_name, book_title);
         let link = project_link(&self.app_url, book_id);
         let html = format!(
-            r#"<p><strong>{reader_name}</strong> replied to feedback on <em>{book_title}</em>:</p>
-<blockquote style="border-left: 3px solid #ccc; padding-left: 12px; color: #555;">{reply_content}</blockquote>
-<p><a href="{link}">View in PlotWeb</a></p>"#
+            r#"<p><strong>{}</strong> replied to feedback on <em>{}</em>:</p>
+<blockquote style="border-left: 3px solid #ccc; padding-left: 12px; color: #555;">{}</blockquote>
+<p><a href="{link}">View in PlotWeb</a></p>"#,
+            as_html(reader_name),
+            as_html(book_title),
+            as_html(reply_content),
         );
         self.send_email(to, &subject, &html).await;
     }
@@ -121,9 +128,12 @@ impl EmailService {
         let subject = format!("{} replied to your feedback on \"{}\"", author_name, book_title);
         let link = format!("{}/read/{}", self.app_url, token);
         let html = format!(
-            r#"<p><strong>{author_name}</strong> replied to your feedback on <em>{book_title}</em>:</p>
-<blockquote style="border-left: 3px solid #ccc; padding-left: 12px; color: #555;">{reply_content}</blockquote>
-<p><a href="{link}">View in PlotWeb</a></p>"#
+            r#"<p><strong>{}</strong> replied to your feedback on <em>{}</em>:</p>
+<blockquote style="border-left: 3px solid #ccc; padding-left: 12px; color: #555;">{}</blockquote>
+<p><a href="{link}">View in PlotWeb</a></p>"#,
+            as_html(author_name),
+            as_html(book_title),
+            as_html(reply_content),
         );
         self.send_email(to, &subject, &html).await;
     }
@@ -135,8 +145,24 @@ fn project_link(app_url: &str, book_id: &str) -> String {
     format!("{app_url}/project/{book_id}")
 }
 
+/// What a person wrote, in the HTML of an email: as it was written, line breaks too.
+fn as_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace("\r\n", "\n")
+        .replace('\n', "<br>")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_was_written_stays_text_and_keeps_its_lines() {
+        assert_eq!(super::as_html("a\n\nb\r\nc"), "a<br><br>b<br>c");
+        assert_eq!(super::as_html(r#"<a href="x">Q & A</a>"#), "&lt;a href=&quot;x&quot;&gt;Q &amp; A&lt;/a&gt;");
+    }
+
     #[test]
     fn emails_link_to_the_project() {
         assert_eq!(

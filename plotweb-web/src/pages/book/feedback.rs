@@ -8,14 +8,16 @@ use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use plotweb_common::{BetaFeedback, Chapter};
 
 use super::panes::editor::scroll_to_text_in_editor;
+use super::passages::Passage;
 use super::state::PaneState;
+use crate::pages::reply_field::reply_field;
 
 /// Render a feedback card in the editor sidebar.
 pub(super) fn editor_feedback_item<AR, RF, DF, ARO, RFO, DFO>(
     __scope: &mut RenderScope,
     pane: PaneState,
     fb: BetaFeedback,
-    scroll_target: Signal<Option<(String, String)>>,
+    scroll_target: Signal<Option<Passage>>,
     reply_drafts: Signal<HashMap<String, String>>,
     author_reply: AR,
     resolve_feedback: RF,
@@ -30,20 +32,17 @@ where
     DFO: Fn() + 'static,
 {
     let _fb_id = fb.id.clone();
-    let fb_id3 = fb.id.clone();
     let fb_id4 = fb.id.clone();
     let fb_id5 = fb.id.clone();
-    let fb_id_enter = fb.id.clone();
-    let fb_id_value = std::rc::Rc::new(fb.id.clone());
-    let fb_id_input = fb.id.clone();
     let class = if fb.resolved { "feedback-card resolved" } else { "feedback-card" };
-    let reply_input_id = format!("author-reply-{}", fb.id);
 
     let reader_line = fb.reader_name.clone();
     let from_agent = fb.is_agent();
     let quote_style = if fb.selected_text.is_empty() { "display:none" } else { "" };
     // Store scroll data in a signal so the onclick closure only captures Copy types (signals)
-    let scroll_data: Signal<(String, String)> = Signal::new((fb.selected_text.clone(), fb.context_block.clone()));
+    let scroll_data = Signal::new(Passage::of(&fb));
+    let id = Signal::new(fb.id.clone());
+    let changed = move || id.with(|id| pane.tools.changed_passages.with(|changed| changed.contains(id)));
     let quote_line = if !fb.selected_text.is_empty() {
         format!("\u{201c}{}\u{201d}", ellipsize(&fb.selected_text, 80))
     } else { String::new() };
@@ -52,28 +51,15 @@ where
         book_reply_item(__scope, r.author_type.clone(), r.author_name.clone(), r.content.clone())
     }).collect();
 
-    let reply_submit_id = __scope.register_handler(author_reply(fb_id_enter));
-    let reply_box = rsx! {
-        div { class: "feedback-reply-input",
-            textarea {
-                id: reply_input_id,
-                placeholder: "Reply...",
-                rows: "1",
-                value: {
-                    let k = fb_id_value.clone();
-                    move || reply_drafts.get().get(k.as_str()).cloned().unwrap_or_default()
-                },
-                oninput: move |v: String| {
-                    let key = fb_id_input.clone();
-                    reply_drafts.update(|m| { m.insert(key, v); });
-                },
-            }
-            ActionIcon { variant: "subtle", size: "xs", onclick: author_reply(fb_id3),
-                {render_tabler_icon(__scope, TablerIcon::Send, TablerIconStyle::Outline)}
-            }
-        }
-    };
-    reply_box.set_attribute("data-onsubmit", &reply_submit_id.0.to_string());
+    let reply_id = Signal::new(fb.id.clone());
+    let reply_box = reply_field(
+        __scope,
+        format!("author-reply-{}", fb.id),
+        move || reply_id.with(|id| reply_drafts.with(|d| d.get(id).cloned())).unwrap_or_default(),
+        move |v| reply_drafts.update(|m| { m.insert(reply_id.get(), v); }),
+        || false,
+        move || author_reply(reply_id.get())(),
+    );
 
     rsx! {
         div {
@@ -91,9 +77,12 @@ where
                     // Set the signal (for cross-chapter navigation), and scroll now (for
                     // same-chapter clicks).
                     scroll_target.set(Some(data.clone()));
-                    scroll_to_text_in_editor(pane, &data.0, &data.1);
+                    scroll_to_text_in_editor(pane, &data);
                 },
                 {quote_line}
+            }
+            if changed() {
+                div { class: "feedback-changed", {plotweb_common::feedback_place::CHANGED} }
             }
             div { class: "feedback-comment", {comment_line} }
             div { class: "feedback-replies",
@@ -129,7 +118,7 @@ where
     AR: Fn(String) -> ARO + 'static + Copy,
     RF: Fn(String) -> RFO + 'static + Copy,
     DF: Fn(String) -> DFO + 'static + Copy,
-    NF: Fn(String, String, String) -> NFO + 'static + Copy,
+    NF: Fn(String, Passage) -> NFO + 'static + Copy,
     ARO: Fn() + 'static,
     RFO: Fn() + 'static,
     DFO: Fn() + 'static,
@@ -138,19 +127,13 @@ where
     let _fb_id = fb.id.clone();
     let fb_id2 = fb.id.clone();
     let fb_id3 = fb.id.clone();
-    let fb_id4 = fb.id.clone();
-    let fb_id5 = fb.id.clone();
-    let fb_id_enter = fb.id.clone();
-    let fb_id_value = std::rc::Rc::new(fb.id.clone());
-    let fb_id_input = fb.id.clone();
     let class = if fb.resolved { "feedback-card resolved" } else { "feedback-card" };
     let fb_reader = fb.reader_name.clone();
     let from_agent = fb.is_agent();
     let fb_comment = fb.comment.clone();
     let quote_style = if fb.selected_text.is_empty() { "display:none" } else { "" };
     let nav_chapter_id = fb.chapter_id.clone();
-    let nav_selected_text = fb.selected_text.clone();
-    let nav_context_block = fb.context_block.clone();
+    let nav_passage = Passage::of(&fb);
     let quote_text = if !fb.selected_text.is_empty() {
         format!("\u{201c}{}\u{201d}", ellipsize(&fb.selected_text, 100))
     } else { String::new() };
@@ -158,31 +141,15 @@ where
         book_reply_item(__scope, r.author_type.clone(), r.author_name.clone(), r.content.clone())
     }).collect();
 
-    let reply_submit_id = __scope.register_handler(author_reply(fb_id_enter));
-    let reply_box = rsx! {
-        div { class: "feedback-reply-input",
-            textarea {
-                id: {format!("author-reply-{}", fb_id4)},
-                placeholder: "Reply...",
-                rows: "1",
-                value: {
-                    let k = fb_id_value.clone();
-                    move || reply_drafts.get().get(k.as_str()).cloned().unwrap_or_default()
-                },
-                oninput: move |v: String| {
-                    let key = fb_id_input.clone();
-                    reply_drafts.update(|m| { m.insert(key, v); });
-                },
-            }
-            ActionIcon {
-                variant: "subtle",
-                size: "xs",
-                onclick: author_reply(fb_id5),
-                {render_tabler_icon(__scope, TablerIcon::Send, TablerIconStyle::Outline)}
-            }
-        }
-    };
-    reply_box.set_attribute("data-onsubmit", &reply_submit_id.0.to_string());
+    let reply_id = Signal::new(fb.id.clone());
+    let reply_box = reply_field(
+        __scope,
+        format!("author-reply-{}", fb.id),
+        move || reply_id.with(|id| reply_drafts.with(|d| d.get(id).cloned())).unwrap_or_default(),
+        move |v| reply_drafts.update(|m| { m.insert(reply_id.get(), v); }),
+        || false,
+        move || author_reply(reply_id.get())(),
+    );
 
     rsx! {
         Paper {
@@ -221,7 +188,7 @@ where
             }
 
             div { class: "feedback-quote", style: quote_style,
-                onclick: navigate_to_feedback(nav_chapter_id, nav_selected_text, nav_context_block),
+                onclick: navigate_to_feedback(nav_chapter_id, nav_passage),
                 {quote_text}
             }
             div { class: "feedback-comment", {fb_comment} }
@@ -296,7 +263,7 @@ where
     AR: Fn(String) -> ARO + 'static + Copy,
     RF: Fn(String) -> RFO + 'static + Copy,
     DF: Fn(String) -> DFO + 'static + Copy,
-    NF: Fn(String, String, String) -> NFO + 'static + Copy,
+    NF: Fn(String, Passage) -> NFO + 'static + Copy,
     ARO: Fn() + 'static,
     RFO: Fn() + 'static,
     DFO: Fn() + 'static,

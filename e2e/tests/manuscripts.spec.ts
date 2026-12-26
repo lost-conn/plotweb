@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import { test, expect, Page, Request } from "@playwright/test";
 import { createBetaLink, createNote, openChapter, openNote, serverNotes, typeInEditor } from "./helpers";
-import { binderBook, chrome, drag, row, typeTitle } from "./binder-helpers";
+import { binderBook, drag, row, typeTitle } from "./binder-helpers";
 import { asReader, contents, openContents, openPage } from "./reader-helpers";
 import { secondManuscript } from "./legacy-device";
 import { onePane } from "./panes-helpers";
@@ -56,7 +56,6 @@ async function twoManuscripts(page: Page): Promise<{ bookId: string; primary: st
 }
 
 async function openManuscript(page: Page, title: string) {
-  await chrome(page);
   await row(page, title).locator(".brow").click();
   await expect(page.locator("#manuscript-view .chapters-pane-header")).toContainText(title);
 }
@@ -185,7 +184,6 @@ test("Find searches this manuscript or all of them, and Replace all touches only
   const panel = page.locator(".find-panel");
   const groups = () => panel.locator(".find-group-title").allInnerTexts();
 
-  await chrome(page);
   await openChapter(page, "Harbour");
   await page.keyboard.press("Control+Shift+F");
   await expect(panel).toBeVisible();
@@ -231,7 +229,6 @@ test("a project reopens into the manuscript last opened on this device", async (
   await page.reload();
   await expect(view(page).locator(".chapters-pane-header")).toContainText("Tidewater", { timeout: 30_000 });
   // Opening a scene of the other makes that one open.
-  await chrome(page);
   await openChapter(page, "Harbour");
   await page.goto(`/project/${bookId}`);
   await expect(view(page).locator(".chapters-pane-header")).toContainText("The Salt Road", { timeout: 30_000 });
@@ -242,7 +239,6 @@ test("\"Set the levels\" opens the stack of the scene's own manuscript", async (
   const { bookId, tide } = await twoManuscripts(page);
   // A chapter from Tidewater's + (its stack is only "Chapter"), dropped into Low water:
   // deeper than Tidewater's stack goes.
-  await chrome(page);
   await page.locator("#binder .badd[title='New chapter in Tidewater']").click();
   await typeTitle(page, "Spring tide");
   await drag(page, "Spring tide", { title: "Low water", frac: 0.5 });
@@ -251,7 +247,6 @@ test("\"Set the levels\" opens the stack of the scene's own manuscript", async (
     .toBe(2);
   // Start from the primary's view, then open the scene.
   await openManuscript(page, "The Salt Road");
-  await chrome(page);
   await row(page, "Spring tide").locator(".brow").click();
   const banner = page.locator("[data-banner=beyond-stack]");
   await expect(banner).toBeVisible({ timeout: 30_000 });
@@ -270,7 +265,6 @@ test("\"Set the levels\" opens the stack of the scene's own manuscript", async (
 test("\"Set the levels\" follows the scene, not the open manuscript", async ({ page }) => {
   test.setTimeout(240_000);
   const { bookId, primary } = await twoManuscripts(page);
-  await chrome(page);
   await page.locator("#binder .badd[title='New chapter in Tidewater']").click();
   await typeTitle(page, "Spring tide");
   await row(page, "Spring tide").locator(".brow").click();
@@ -342,7 +336,6 @@ test("a one-manuscript project's requests never name a manuscript", async ({ pag
   await page.keyboard.press("Control+Shift+F");
   await expect(page.locator(".find-panel .find-scope-option")).toHaveText(["This chapter", "Whole book"]);
   await page.keyboard.press("Escape");
-  await chrome(page);
   await row(page, "Harbour").hover();
   await tool(page, "Preview as reader", "Harbour").click();
   await expect(page).toHaveURL(new RegExp(`/preview/${bookId}\\?section=[^&]+$`));

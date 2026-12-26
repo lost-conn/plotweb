@@ -25,10 +25,14 @@
 //! show **scene cards** (POV, setting, cast, status, synopsis, *When*) and, on a note,
 //! the scenes whose cards name it ("Appears in"); the agent may not write a card, nor
 //! the time or facets of any node with a role (`AgentEdit::SetCard`/`SetFacets`), and
-//! no tool reaches one. Note *bodies* are also
-//! out of reach after creation — see [`PlotwebMcp::update_note`] — because for a
-//! cut-over book the sync engine is the only writer of a body, and a REST-shaped write
-//! there is silently dropped (see `routes::notes::update_note_inner`).
+//! no tool reaches one.
+//!
+//! A note's *text* can be added to, and one exact passage of it replaced
+//! ([`PlotwebMcp::edit_note_text`], through [`crate::note_text`], which edits the stored
+//! document as a device does). It can never be replaced whole or emptied: notes have no
+//! version history, so the author could not get the old text back. No other tool takes a
+//! body for an existing note: a REST-shaped write there is silently dropped (see
+//! `routes::notes::update_note_inner`).
 //!
 //! # The reports inbox
 //!
@@ -112,7 +116,10 @@ const SNIPPET_RADIUS: usize = 80;
 const MAX_QUERY_CHARS: usize = 500;
 const MAX_QUOTE_CHARS: usize = 2_000;
 const MAX_COMMENT_CHARS: usize = 10_000;
-const MAX_NOTE_BODY_CHARS: usize = 100_000;
+const MAX_NOTE_BODY_CHARS: usize = crate::note_text::MAX_NOTE_CHARS;
+/// Longest text `edit_note_text` adds, or puts in place of a passage, in one call.
+const MAX_APPEND_CHARS: usize = 20_000;
+const MAX_REPLACEMENT_CHARS: usize = 4_000;
 /// The beta reader stores at most this much of the enclosing paragraph as a comment's
 /// `context_block`; agent comments do the same so the rail treats them alike.
 const CONTEXT_BLOCK_CHARS: usize = 200;
@@ -138,13 +145,17 @@ appears in the author's feedback rail, marked as coming from you. Reply to exist
 reader or agent feedback with reply_to_feedback, and see it with list_feedback.
 - Organise notes: create_note, and update_note to rename, recolour, move, pin or set \
 timeline facets.
+- Write in notes: edit_note_text adds text to the end of a note, or replaces one exact \
+passage of it. The author may be writing in the same note: keep to what you were asked, \
+and add rather than replace when in doubt. Notes have no version history, so what you \
+replace is gone: tell the author in your answer what you changed.
 
 What you cannot and must not do:
 - You cannot write, rewrite, retitle, reorder or delete manuscript prose, and there \
 is no tool for it. If you think a passage should change, say so in a review comment \
 and let the author decide. Do not paste replacement prose into notes as a workaround.
-- Note bodies cannot be edited after creation yet; create_note can set a new note's \
-initial body only.
+- You cannot rewrite a whole note, empty it or delete it, and the text of an excluded \
+or cut scene is manuscript prose, not a note.
 - Scene cards are the author's plan and are read only to you, and so is the time of \
 any chapter or scene. Suggest a synopsis or a status in a review comment.
 
@@ -296,9 +307,33 @@ pub struct CreateNoteParams {
     pub facets: Option<FacetsParam>,
     /// Pin it in time (the timeline draws it across its own dates only).
     pub pinned: Option<bool>,
-    /// The new note's initial body, as Markdown. Only at creation: note bodies
-    /// cannot be edited afterwards through this server.
+    /// The new note's initial body, as Markdown. Later, edit_note_text adds to it.
     pub body: Option<String>,
+}
+
+/// Exactly one of `append` and `replace`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EditNoteTextParams {
+    /// The book's id.
+    pub book_id: String,
+    /// The note to write in.
+    pub note_id: String,
+    /// Markdown to add after the note's last paragraph (at most 20,000 characters).
+    pub append: Option<String>,
+    /// One passage to replace.
+    pub replace: Option<ReplacePassage>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacePassage {
+    /// The passage, copied exactly from read_note: within one paragraph, heading or list
+    /// item, and found only once in the note.
+    pub quote: String,
+    /// What to put in its place: one line of plain text, not Markdown (at most 4,000
+    /// characters). It keeps the passage's formatting. An empty string takes the passage out.
+    pub with: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1436,7 +1471,7 @@ impl PlotwebMcp {
     }
 
     #[tool(
-        description = "Create a note, optionally under a parent note, with facets and an initial Markdown body. The body can only be set here, at creation; it cannot be edited afterwards through this server.",
+        description = "Create a note, optionally under a parent note, with facets and an initial Markdown body. To write in a note that already exists, use edit_note_text.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
     async fn create_note(
@@ -1537,12 +1572,82 @@ impl PlotwebMcp {
         })))
     }
 
+    /// The one tool that changes a note's text. What it does to the stored document, and
+    /// why it is safe beside an author typing, is [`crate::note_text`]'s.
+    #[tool(
+        description = "Write in an existing note: either append Markdown after its last paragraph, or replace one exact passage. Pass exactly one of the two. The rest of the note stays as it is, also what the author is typing at that moment. For replace, read the note with read_note first and copy the quote exactly (only whitespace differences are forgiven); a quote that is missing, or there more than once, is an error and changes nothing. Notes have no version history, so replaced words cannot be got back: append when in doubt. A whole note can be neither rewritten nor emptied. Chapters and scenes cannot be written, excluded and cut ones included. The text is stored when this answers. If no answer arrives, read the note again before asking again; text that already stands in the note is not added a second time.",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn edit_note_text(
+        &self,
+        Parameters(p): Parameters<EditNoteTextParams>,
+        Extension(parts): Extension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let auth = token(&parts)?;
+        if let Err(e) = self.check_book(&auth, &p.book_id).await {
+            return Ok(e);
+        }
+        let (edit, mut done) = match (p.append, p.replace) {
+            (Some(md), None) => {
+                if let Err(e) = check_len("append", &md, MAX_APPEND_CHARS) {
+                    return Ok(e);
+                }
+                if md.trim().is_empty() {
+                    return Ok(tool_error("append has no text; nothing was changed"));
+                }
+                let Some(blocks) = text::markdown_to_docnode_json(md.trim()) else {
+                    return Ok(tool_error("append could not be read as Markdown; nothing was changed"));
+                };
+                let said = json!({ "appended": text::readable_text(&blocks, Legacy::Html) });
+                (plotweb_crdt::NoteTextEdit::Append { blocks }, said)
+            }
+            (None, Some(ReplacePassage { quote, with })) => {
+                if let Err(e) = check_len("quote", &quote, MAX_QUOTE_CHARS)
+                    .and_then(|()| check_len("with", &with, MAX_REPLACEMENT_CHARS))
+                {
+                    return Ok(e);
+                }
+                if quote.trim().is_empty() {
+                    return Ok(tool_error("quote is empty; nothing was changed"));
+                }
+                if with.trim().lines().count() > 1 {
+                    return Ok(tool_error(
+                        "with must be one line of text; nothing was changed (use append to add paragraphs)",
+                    ));
+                }
+                let said = json!({ "replaced": normalize_ws(&quote), "with": normalize_ws(&with) });
+                (plotweb_crdt::NoteTextEdit::Replace { quote, with }, said)
+            }
+            _ => {
+                return Ok(tool_error(
+                    "pass exactly one of append (text for the end of the note) and replace ({quote, with}); \
+                     nothing was changed",
+                ));
+            }
+        };
+        // The rule's early answer; it is asked again on the tree the write holds.
+        if let Err(e) = self.allowed(&p.book_id, AgentEdit::WriteBody { node: &p.note_id }).await {
+            return Ok(e);
+        }
+        match crate::note_text::edit(&self.state, &p.book_id, &p.note_id, edit, &agent_name(&auth)).await {
+            Ok(written) => {
+                done["note_id"] = json!(p.note_id);
+                if let Some(paragraph) = written.paragraph {
+                    done["paragraph_now"] = json!(paragraph);
+                }
+                Ok(json_result(done))
+            }
+            Err(e) => Ok(tool_error(e)),
+        }
+    }
+
     /// Structure only — title, colour, facets, pin, place in the tree. There is
     /// deliberately no body parameter: for a cut-over book a REST-shaped body write is
     /// dropped because sync is the body's only writer, and a tool that returned success
-    /// for text that went nowhere would be worse than no tool.
+    /// for text that went nowhere would be worse than no tool. A note's text is
+    /// [`Self::edit_note_text`]'s, which can do less to it than a body parameter suggests.
     #[tool(
-        description = "Change a note's title, colour, facets, pin, or place in the notes tree (parent_id and/or position). It cannot change a note's body, nor anything of a chapter or scene (its scene card, colour or time).",
+        description = "Change a note's title, colour, facets, pin, or place in the notes tree (parent_id and/or position). It cannot change a note's text (edit_note_text does), nor anything of a chapter or scene (its scene card, colour or time).",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     async fn update_note(

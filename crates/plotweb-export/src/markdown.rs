@@ -81,6 +81,7 @@ mod tests {
 
     fn input(chapters: Vec<(&str, &str)>) -> ExportInput {
         ExportInput {
+            presets: Default::default(),
             title: "Book".into(),
             description: String::new(),
             chapters: chapters
@@ -116,6 +117,7 @@ mod tests {
             opening: Opening::Page { depth: 0 },
         };
         let md = render(&ExportInput {
+            presets: Default::default(),
             title: "Book".into(),
             description: String::new(),
             chapters: vec![
@@ -154,7 +156,7 @@ mod tests {
     }
 
     fn rendered(chapters: Vec<ExportChapter>) -> String {
-        render(&ExportInput { title: "Book".into(), description: String::new(), chapters })
+        render(&ExportInput { presets: Default::default(), title: "Book".into(), description: String::new(), chapters })
     }
 
     #[test]

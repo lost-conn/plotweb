@@ -22,7 +22,8 @@ pub fn render(input: &ExportInput) -> Result<Vec<u8>, ExportError> {
     if !input.description.trim().is_empty() {
         builder.metadata("description", input.description.trim())?;
     }
-    builder.stylesheet(STYLESHEET.as_bytes())?;
+    let presets = plotweb_common::text_preset::css_in_print(&input.presets);
+    builder.stylesheet(format!("{STYLESHEET}{presets}").as_bytes())?;
 
     for (i, page) in pages(&input.chapters).into_iter().enumerate() {
         let lead = &page[0];
@@ -110,6 +111,7 @@ mod tests {
     #[test]
     fn centered_paragraph_survives_into_the_epub_chapter_xhtml() {
         let input = ExportInput {
+            presets: Default::default(),
             title: "Book".into(),
             description: String::new(),
             chapters: vec![ExportChapter::chapter("One", aligned_paragraph_json("center", "Centered"))],
@@ -130,8 +132,29 @@ mod tests {
     }
 
     #[test]
+    fn the_stylesheet_has_the_presets() {
+        let input = ExportInput {
+            title: "Book".into(),
+            description: String::new(),
+            chapters: vec![ExportChapter::chapter("One", crate::test_support::preset_paragraph_json())],
+            presets: crate::test_support::looks(),
+        };
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(render(&input).unwrap())).unwrap();
+        let mut read = |name: &str| {
+            let mut s = String::new();
+            zip.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+            s
+        };
+        let css = read("OEBPS/stylesheet.css");
+        assert!(css.starts_with("hr {") && css.contains(".pw-preset-both{font-family:'M PLUS 1p';font-size:0.8em;}"), "{css}");
+        assert!(css.contains(".pw-preset-size{font-size:2.4em;}") && !css.contains("a;b"), "{css}");
+        assert!(read("OEBPS/chapter_1.xhtml").contains(r#"<span class="pw-preset-both">"#));
+    }
+
+    #[test]
     fn nested_sections_are_headed_by_level_and_nested_in_the_contents() {
         let input = ExportInput {
+            presets: Default::default(),
             title: "Book".into(),
             description: String::new(),
             chapters: vec![
@@ -168,6 +191,7 @@ mod tests {
         };
         let read = |scene: Opening| {
             let input = ExportInput {
+                presets: Default::default(),
                 title: "Book".into(),
                 description: String::new(),
                 chapters: vec![
@@ -209,6 +233,7 @@ mod tests {
     #[test]
     fn scene_break_renders_as_self_closing_hr_linked_to_a_stylesheet() {
         let input = ExportInput {
+            presets: Default::default(),
             title: "Book".into(),
             description: String::new(),
             chapters: vec![ExportChapter::chapter("One", "Para one.\n\n---\n\nPara two.")],

@@ -28,9 +28,10 @@ use serde::{Deserialize, Serialize};
 /// operations, so it can edit a book that is no longer flat. P7c bumped it to 4
 /// ([`BINDER_SCHEMA`]): the client has the binder. P8b bumped it to 5 ([`CARD_SCHEMA`]):
 /// the client shows and edits scene cards. P9c bumped it to 6 ([`MANUSCRIPTS_SCHEMA`]):
-/// every surface follows the open manuscript. A device below this shows "needs update"
+/// every surface follows the open manuscript. It is 7 since [`PRESET_SCHEMA`]: a passage
+/// may be in a text preset. A device below this shows "needs update"
 /// in Settings → Devices.
-pub const CLIENT_SCHEMA: u32 = 6;
+pub const CLIENT_SCHEMA: u32 = 7;
 
 /// The first schema that speaks project documents. A client below it must never see
 /// one: the server answers 426 for a project-backed book.
@@ -67,6 +68,13 @@ pub const CARD_SCHEMA: u32 = 5;
 /// (`plotweb-server`'s `client_gate::required_schema`); every other binder book keeps
 /// requiring [`BINDER_SCHEMA`].
 pub const MANUSCRIPTS_SCHEMA: u32 = 6;
+
+/// The first schema whose editor knows the mark of a text preset ([`crate::text_preset`]).
+/// An older one cannot open a text that has it, and stops saving one it has open when it
+/// arrives. The server therefore requires this for a book with **a body that holds the
+/// mark** (`plotweb-server`'s `text_marks`), and for no other: a list of presets nothing uses
+/// holds nobody.
+pub const PRESET_SCHEMA: u32 = 7;
 
 /// The request header carrying a client's identity.
 pub const CLIENT_HEADER: &str = "x-plotweb-client";

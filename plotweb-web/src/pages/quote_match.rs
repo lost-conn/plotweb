@@ -8,6 +8,8 @@
 //! Pure code, host-tested; `pages/reader.rs` and `pages/book/panes/editor.rs` walk the
 //! DOM and draw.
 
+use plotweb_common::feedback_place::{FeedbackPlace, VisibleText};
+
 /// Collapse runs of whitespace into a single space and trim.
 pub fn normalize_whitespace(s: &str) -> String {
     normalize_whitespace_map(s).0
@@ -90,6 +92,31 @@ pub fn find_quote_or_start(text: &str, quote: &str, context: &str) -> Option<(us
     })
 }
 
+/// Where a comment's passage is in a text, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Found {
+    /// The same twice: the spot it was at, with nothing of it left.
+    pub start: usize,
+    pub end: usize,
+    /// These are not the words that were selected.
+    pub changed: bool,
+}
+
+/// Where the passage that read `quote` is in `text`: where the server said it is in this very
+/// text, else where it is read, as [`find_quote`].
+pub fn find_passage(text: &VisibleText, quote: &str, context: &str, place: Option<&FeedbackPlace>) -> Option<Found> {
+    if let Some(FeedbackPlace { spot, changed, leads }) = place
+        && spot.within == text.fingerprint()
+    {
+        let (start, end) = text.bytes(spot.start, spot.end).unwrap_or_else(|| {
+            let at = text.byte_at(spot.start, *leads);
+            (at, at)
+        });
+        return Some(Found { start, end, changed: *changed });
+    }
+    find_quote(text.raw(), quote, context).map(|(start, end)| Found { start, end, changed: false })
+}
+
 /// How long the longest run of bytes in both `a` and `b` is. O(n·m): for short contexts.
 fn longest_common_substring(a: &str, b: &str) -> usize {
     let mut longest = 0;
@@ -126,6 +153,28 @@ mod tests {
 
     fn quoted<'a>(text: &'a str, quote: &str, context: &str) -> Option<&'a str> {
         find_quote(text, quote, context).map(|(start, end)| &text[start..end])
+    }
+
+    #[test]
+    fn a_passage_is_where_it_was_said_to_be_in_this_text_and_searched_for_in_another() {
+        use plotweb_common::feedback_place::TextSpot;
+        let text = VisibleText::of("The bell rang. The bell rang.".into());
+        let place = |start, end, changed, within: &VisibleText| FeedbackPlace {
+            spot: TextSpot { start, end, within: within.fingerprint().into() },
+            changed,
+            leads: false,
+        };
+        let found = |place: Option<&FeedbackPlace>| {
+            find_passage(&text, "bell", "", place).map(|f| (f.start, &text.raw()[f.start..f.end], f.changed))
+        };
+        assert_eq!(found(Some(&place(15, 19, false, &text))), Some((19, "bell", false)));
+        assert_eq!(found(Some(&place(15, 23, true, &text))), Some((19, "bell rang", true)));
+        assert_eq!(found(Some(&place(3, 3, true, &text))), Some((3, "", true)));
+        let head = FeedbackPlace { leads: true, ..place(3, 3, true, &text) };
+        assert_eq!(found(Some(&head)), Some((4, "", true)));
+        let other = VisibleText::of("The bell rang.".into());
+        assert_eq!(found(Some(&place(15, 19, false, &other))), Some((4, "bell", false)));
+        assert_eq!(found(None), Some((4, "bell", false)));
     }
 
     #[test]

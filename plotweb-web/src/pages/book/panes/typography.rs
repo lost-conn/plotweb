@@ -3,7 +3,6 @@
 use rinch::prelude::*;
 use plotweb_common::FontSettings;
 
-use crate::chrome_settings::ChromeFade;
 use crate::fonts;
 use crate::store::AppStore;
 
@@ -201,7 +200,13 @@ fn font_picker(
                         {font_option(__scope, f.family.clone(), f.category.clone(), apply)}
                     }
                     if fonts::font_catalog().get().is_empty() {
-                        div { class: "font-loading", {"Loading fonts..."} }
+                        div { class: "font-loading",
+                            {|| if fonts::catalog_failed() {
+                                "The list of fonts could not be fetched. Check your connection and open the project again."
+                            } else {
+                                "Loading fonts..."
+                            }}
+                        }
                     } else if filtered_fonts(category, &query.get()).is_empty() {
                         div { class: "font-empty", {"No fonts found"} }
                     }
@@ -333,46 +338,6 @@ pub(in crate::pages::book) fn render(
                                 fs.heading_indent = if val.abs() < 0.01 { None } else { Some(val) };
                                 save_font_settings(fs, state, store);
                             })}
-                    }
-                    Space { h: "lg" }
-                    Text { weight: "600", size: "sm", "Writing" }
-                    Space { h: "xs" }
-                    // Per *device*, not per account — a manuscript proofread on a
-                    // laptop and drafted on a phone wants different answers. See
-                    // `crate::spell::settings`.
-                    div { class: "typo-switch-row", id: "pw-spellcheck",
-                        Switch {
-                            label: "Spellcheck",
-                            description: "Underline misspelled words while you write. Remembered on this device.",
-                            checked_fn: move || store.spellcheck_enabled.get(),
-                            onchange: move || {
-                                let next = !store.spellcheck_enabled.get();
-                                store.spellcheck_enabled.set(next);
-                                crate::spell::settings::persist(next);
-                            },
-                        }
-                    }
-                    // Per *device*, not per account — see `crate::chrome_settings`.
-                    // Changing it while the chrome is mid-collapse reveals everything
-                    // (`editor_writing.set(false)`) rather than leaving something
-                    // collapsed that the new choice has no way back to.
-                    div { class: "typo-switch-row",
-                        span { class: "font-selector-label", "While writing, hide" }
-                        select {
-                            id: "pw-chrome-fade",
-                            class: "pw-typo-select",
-                            value: {move || store.chrome_fade.get().value().to_string()},
-                            onchange: move |v: String| {
-                                let next = ChromeFade::from_value(v.as_bytes());
-                                store.chrome_fade.set(next);
-                                crate::chrome_settings::persist(next);
-                                state.editor_writing.set(false);
-                            },
-                            option { value: "1", "Sidebar and toolbar" }
-                            option { value: "sidebar", "Sidebar only" }
-                            option { value: "0", "Nothing" }
-                        }
-                        Text { size: "xs", color: "dimmed", "Remembered on this device." }
                     }
                     Space { h: "lg" }
                     Text { size: "sm", color: "dimmed", "Preview:" }

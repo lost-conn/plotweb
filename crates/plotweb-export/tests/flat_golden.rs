@@ -15,6 +15,7 @@ fn book() -> ExportInput {
         {"type":"paragraph","content":[{"type":"text","text":"After the break "},{"type":"text","text":"boldly","marks":[{"type":"bold"}]}]},
         {"type":"horizontal_rule"}]}"#;
     ExportInput {
+        presets: Default::default(),
         title: "The Flat Book".into(),
         description: "Three chapters and an empty one.".into(),
         chapters: vec![

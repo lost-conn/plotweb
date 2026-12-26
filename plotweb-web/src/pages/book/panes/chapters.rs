@@ -11,6 +11,7 @@ use crate::store::AppStore;
 use super::super::state::{BookState, PaneState};
 use super::super::{stage, surface};
 use super::super::BookPane;
+use super::super::passages::Passage;
 use super::editor::scroll_to_text_in_editor;
 
 /// Record the open chapter's live word count in the chapter list.
@@ -82,7 +83,7 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
     store: AppStore,
     pane: PaneState,
     new_chapter_id: &str,
-    pending_scroll: Option<Signal<Option<(String, String)>>>,
+    pending_scroll: Option<Signal<Option<Passage>>>,
 ) {
     let state = state.at(pane);
     let view = crate::panes_model::View::Node(new_chapter_id.to_string());
@@ -121,15 +122,15 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
 }
 
 /// A feedback item's quote, scrolled to in `pane`, which already holds `chapter_id`.
-fn scroll_when_held(pane: PaneState, chapter_id: &str, pending_scroll: Option<Signal<Option<(String, String)>>>) {
+fn scroll_when_held(pane: PaneState, chapter_id: &str, pending_scroll: Option<Signal<Option<Passage>>>) {
     if pane.loaded.get().as_deref() != Some(chapter_id) {
         return;
     }
     if let Some(scroll_signal) = pending_scroll
-        && let Some((selected_text, context_block)) = scroll_signal.get()
+        && let Some(passage) = scroll_signal.get()
     {
         scroll_signal.set(None);
-        scroll_to_text_in_editor(pane, &selected_text, &context_block);
+        scroll_to_text_in_editor(pane, &passage);
     }
 }
 
@@ -140,7 +141,7 @@ pub(in crate::pages::book) fn load_chapter(
     store: AppStore,
     pane: PaneState,
     new_chapter_id: &str,
-    pending_scroll: Option<Signal<Option<(String, String)>>>,
+    pending_scroll: Option<Signal<Option<Passage>>>,
 ) {
     // As the page: on the desktop an answer is dropped with the scope that asked, and the
     // row clicked is drawn again before it comes. The pane would never open.
@@ -152,7 +153,7 @@ fn fetch_chapter(
     store: AppStore,
     pane: PaneState,
     new_chapter_id: &str,
-    pending_scroll: Option<Signal<Option<(String, String)>>>,
+    pending_scroll: Option<Signal<Option<Passage>>>,
 ) {
     let bid = state.bid_signal.get();
     // Clear any pending auto-save timer (the leave wrote it).
@@ -183,8 +184,10 @@ fn fetch_chapter(
     // Nor may anything be typed: it would go to the node still in the editor, or (the
     // page's first) to none, and be replaced by what is fetched.
     crate::local_store::hold_for_text(pane.id, &pane.handle.get());
-    api::get::<Chapter>(
+    let stored = crate::local_book::named_body(&bid, &new_cid);
+    api::get_text::<Chapter>(
         &format!("/api/books/{}/chapters/{}", bid, new_cid),
+        stored,
         move |result| {
         if !state.live() {
             return;
@@ -201,6 +204,7 @@ fn fetch_chapter(
         // The server has its text and cannot read it: what follows shows this device's copy,
         // or says so, and never takes a blank for it (`crate::unreadable`).
         let unreadable = rinch_core::untracked(|| crate::unreadable::is(&new_cid));
+        let from_device = result.is_err();
         let result = match result {
             Err(_) if unreadable || crate::local_book::is_project(&bid) => store
                 .chapters
@@ -223,6 +227,10 @@ fn fetch_chapter(
             if unreadable {
                 chapter.content.clear();
             }
+            // Known only from the project's document (it has no dates): its text is not the
+            // blank in this row. With none stored here either, the page says so
+            // (`crate::unreadable::missing`).
+            let no_text = unreadable || (from_device && chapter.created_at.is_empty());
             // Bail if the user switched away while this fetch was in flight, so a
             // slow stale response can't clobber the now-current chapter's editor. The
             // pane must still show it, and this must still be the pane's latest open
@@ -268,7 +276,7 @@ fn fetch_chapter(
                 handle.clone(),
                 bid.clone(),
                 new_cid.clone(),
-                (!unreadable).then(|| chapter.content.clone()),
+                (!no_text).then(|| chapter.content.clone()),
             );
 
             // The comment's quote the scene was opened at, if it was (once it is attached).

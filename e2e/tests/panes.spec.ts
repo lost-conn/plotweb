@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 import { createBook, importChapters, login, logout, noteRow, openSettings, registerNewUser, serverNotes, unsentLabels } from "./helpers";
-import { chrome, menu, row } from "./binder-helpers";
+import { menu, row } from "./binder-helpers";
 import { secondManuscript } from "./legacy-device";
 import {
   binderUp,
@@ -167,7 +167,6 @@ test("two panes typed in, each closed inside its save window: the text is kept",
   await closePane(page, 1);
   await paneCount(page, 1);
   await typeIn(page, 0, " And again.");
-  await chrome(page);
   await clickRow(page, "Cliff", "Shift");
   await shows(page, 1, "Cliff");
   await typeIn(page, 0, " Last.");
@@ -364,7 +363,6 @@ test("the keyboard: Ctrl+Alt+arrows, the sheet's Ctrl+B, and Bold where the text
   await expect(editorOf(page, 0).locator("strong")).toHaveText("Bold");
   await expect(page.locator(".book-sidebar")).toBeHidden();
   // Elsewhere it is the binder.
-  await chrome(page);
   await pane(page, 0).locator(".pane-crumb").click();
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   await page.keyboard.press("Control+b");
@@ -433,7 +431,6 @@ test("too narrow for the columns: one pane at a time, every one within reach, no
     await page.setViewportSize({ width, height: 800 });
     await expect(page.locator(".pane:visible")).toHaveCount(1);
     await expect(pane(page, 0)).toBeVisible();
-    await chrome(page);
     const tabs = page.locator(`${strip} [role=tab]`);
     await expect(tabs).toHaveCount(3);
     await expect(tabs.nth(0)).toHaveAttribute("aria-selected", "true");
@@ -444,7 +441,8 @@ test("too narrow for the columns: one pane at a time, every one within reach, no
     await expect(editorOf(page, 2)).toContainText("Cliff text.");
     await tabs.nth(0).click();
     await typeIn(page, 0, ` At ${width}.`);
-    await chrome(page);
+    // The stops are away while the author writes.
+    await page.keyboard.press("Escape");
   }
   await page.setViewportSize({ width: 1440, height: 900 });
   await expect(page.locator(".pane:visible")).toHaveCount(3);
@@ -581,7 +579,6 @@ test("the switch turned off with three panes open and unsent text in each", asyn
   await typeIn(page, 0, " Harbour unsent.");
   await typeIn(page, 1, " Ines unsent.");
   await typeIn(page, 2, " Cliff unsent.");
-  await chrome(page);
   // Settings is a page of its own: leave by the rail, without a moment to save.
   await page.locator('#tools-rail .tool[aria-label="All projects"]').click();
   await openSettings(page);
@@ -636,10 +633,8 @@ test("two tabs with different panes of one project", async ({ page, context }) =
 
   // Harbour open in both, typed in both.
   await typeIn(b, 0, " From B.");
-  await chrome(b);
   await page.bringToFront();
   await typeIn(page, 0, " From A.");
-  await chrome(page);
   await closePane(page, 0);
   await expect
     .poll(() => serverText(page, bookId, "chapters", scenes[0]), { timeout: 60_000 })
@@ -741,7 +736,6 @@ test("scenes of two manuscripts beside each other, each in its own fonts; the to
   expect(await gap(0)).toBe(await gap(1));
 
   // Typography opens on the focused pane's manuscript, and changes that pane alone.
-  await chrome(page);
   await page.locator('#tool-typography:visible, #tools-rail [aria-label="Typography"]').first().click();
   await expect(page.locator("#typography-of")).toHaveText("The typography of Tidewater.");
   const was = await gap(0);
@@ -832,7 +826,6 @@ test("signed out with panes open and text unsent: stored, marked, and sent when 
   await page.route(/\/sync\//, (route) => route.abort());
   await typeIn(page, 0, " Left.");
   await typeIn(page, 1, " Right.");
-  await chrome(page);
   // Sign out is on the page only in the tools rail: two columns too narrow for the binder.
   await page.setViewportSize({ width: 1040, height: 800 });
   await page.locator('#tools-rail [aria-label="Sign out"]').click();
@@ -861,8 +854,9 @@ test("the tools open beside the scene, and the rail has them all", async ({ page
   await focused(page, 1);
   await expect(pane(page, 1).locator("#timeline-pane")).toBeVisible();
   const rail = page.locator("#tools-rail");
-  // P10c's ten, and the Layout presets (P10e).
-  await expect(rail.locator(".tool")).toHaveCount(11);
+  // P10c's ten, the Layout presets (P10e) and Connections.
+  await expect(rail.locator(".tool")).toHaveCount(12);
+  await expect(rail.locator('[aria-label="Connections"]')).toBeVisible();
   // From a tool's pane another takes its place, never the scene's.
   await rail.locator('[aria-label="History"]').click();
   await paneCount(page, 3);

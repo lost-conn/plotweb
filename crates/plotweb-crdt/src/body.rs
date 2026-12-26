@@ -126,7 +126,7 @@ pub fn project_body(content: &str, kind: BodyKind) -> Result<Vec<u8>, String> {
 /// (`roundtrip_body` short-circuits empty to `Clean` before calling this; `project_body`
 /// relies on this branch to emit the empty-doc snapshot.)
 fn prepare_body_node(content: &str, kind: BodyKind) -> Result<(Rc<Schema>, Node, &'static str), String> {
-    let schema = Rc::new(Schema::starter_kit());
+    let schema = Rc::new(plotweb_text::schema());
 
     if content.trim().is_empty() {
         // An empty body projects trivially to a single empty paragraph — what the
@@ -345,7 +345,7 @@ fn is_text(n: &DocNode) -> bool {
 /// that carry identical marks (and attrs) into one, concatenating their text, and drop
 /// empty text runs. Two inline sequences with the same per-character text + marks
 /// coalesce to the same form regardless of how the source split them into nodes.
-fn coalesce(node: &DocNode) -> DocNode {
+pub(crate) fn coalesce(node: &DocNode) -> DocNode {
     let mut content: Vec<DocNode> = Vec::with_capacity(node.content.len());
     for child in &node.content {
         let child = coalesce(child);
@@ -577,7 +577,7 @@ mod tests {
 
     /// What a syncing client's document holds: the node projected as-is.
     fn client_snapshot(json: &str) -> Vec<u8> {
-        let schema = Rc::new(Schema::starter_kit());
+        let schema = Rc::new(plotweb_text::schema());
         let doc: DocNode = serde_json::from_str(json).unwrap();
         let node = schema.node_from_doc(&doc).unwrap();
         project_node_to_snapshot(&schema, node, "client").unwrap()
@@ -656,7 +656,7 @@ mod tests {
 
         // Prove the converter + HTML parse gives one paragraph per line (no collapse).
         // This is exactly the Node roundtrip_body builds for a legacy chapter.
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let html = plotweb_common::markdown_to_html(md);
         let slice = slice_from_html(&schema, &html).expect("converted legacy md must parse");
         let doc = schema
@@ -695,7 +695,7 @@ mod tests {
                   - second item";
 
         // Structure check: heading, paragraph, bullet_list.
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let html = plotweb_common::markdown_to_html(md);
         let slice = slice_from_html(&schema, &html).expect("converted legacy md must parse");
         let doc = schema.branch("doc", slice.content.clone()).unwrap();
@@ -735,7 +735,7 @@ mod tests {
 
         // Structural: the converted note has one paragraph with a hard_break; the
         // split turns it into three paragraphs and leaves no hard_break behind.
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let slice = slice_from_html(&schema, html).unwrap();
         let doc = schema.branch("doc", slice.content.clone()).unwrap();
         let before = doc.to_doc().unwrap();
@@ -815,7 +815,7 @@ mod tests {
             assert!(!bytes.is_empty(), "empty-doc snapshot has bytes");
             // It reloads as a real CRDT and materializes to a one-block doc.
             let session = CollabSession::from_bytes(&bytes).expect("empty snapshot reloads");
-            let schema = Rc::new(Schema::starter_kit());
+            let schema = Rc::new(plotweb_text::schema());
             let doc = session
                 .projected_doc(&schema)
                 .expect("materializes")
@@ -837,7 +837,7 @@ mod tests {
         ]}"#;
         let bytes = project_body(json, BodyKind::Chapter).expect("projects");
 
-        let schema = Rc::new(Schema::starter_kit());
+        let schema = Rc::new(plotweb_text::schema());
         let session = CollabSession::from_bytes(&bytes).expect("blob reloads");
         let materialized = session
             .projected_doc(&schema)
@@ -935,7 +935,7 @@ pub fn compare_body(content: &str, canonical: &[u8], kind: BodyKind) -> Shadow {
 /// save path produces, so git ends up with content indistinguishable from the editor
 /// having saved it.
 pub fn materialize_body(canonical: &[u8]) -> Result<String, String> {
-    let schema = Rc::new(Schema::starter_kit());
+    let schema = Rc::new(plotweb_text::schema());
     let stored = CollabSession::from_bytes(canonical)
         .map_err(|e| format!("stored document did not load: {e}"))?;
     let node = stored
@@ -945,6 +945,14 @@ pub fn materialize_body(canonical: &[u8]) -> Result<String, String> {
         .to_doc()
         .map_err(|e| format!("could not serialize the materialized document: {e}"))?;
     serde_json::to_string(&doc).map_err(|e| format!("could not encode DocNode JSON: {e}"))
+}
+
+/// Whether the stored body holds the mark of a text preset ([`plotweb_common::text_preset`]),
+/// whatever its value. One that names the mark and does not read counts as holding it.
+pub fn body_holds_preset(canonical: &[u8]) -> bool {
+    use plotweb_common::text_preset::{mentions, without_marks};
+    // The name is there for a while after the last mark is taken off: only a hint.
+    mentions(canonical) && materialize_body(canonical).map_or(true, |text| without_marks(text.as_bytes()).is_some())
 }
 
 /// Apply `content` to an existing body document **as an edit**, returning the new

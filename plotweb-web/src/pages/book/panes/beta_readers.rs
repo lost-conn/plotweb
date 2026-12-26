@@ -5,6 +5,7 @@ use rinch::prelude::*;
 
 use crate::store::AppStore;
 
+use super::super::passages::Passage;
 use super::super::BookPane;
 use super::super::beta_links;
 use super::super::feedback::overview_feedback_item;
@@ -26,7 +27,7 @@ where
     AR: Fn(String) -> ARO + 'static + Copy,
     RF: Fn(String) -> RFO + 'static + Copy,
     DF: Fn(String) -> DFO + 'static + Copy,
-    NF: Fn(String, String, String) -> NFO + 'static + Copy,
+    NF: Fn(String, Passage) -> NFO + 'static + Copy,
     ARO: Fn() + 'static,
     RFO: Fn() + 'static,
     DFO: Fn() + 'static,

@@ -196,11 +196,33 @@ fn notice(put_back: &[(String, How)]) -> String {
 }
 
 /// Said where the text would be.
-pub(crate) const TITLE: &str = "This text can\u{2019}t be read";
-pub(crate) const EXPLAINED: &str = "The server\u{2019}s copy is damaged, and this device doesn\u{2019}t have one. \
+const TITLE: &str = "This text can\u{2019}t be read";
+const EXPLAINED: &str = "The server\u{2019}s copy is damaged, and this device doesn\u{2019}t have one. \
      Open the project on a device where you wrote or read this text, and it will be put back from there.";
 /// The save line's half.
-pub(crate) const STATUS: &str = "Can\u{2019}t be read";
+const STATUS: &str = "Can\u{2019}t be read";
+
+/// What stands where a node's text would be when there is none to show.
+pub(crate) struct Missing {
+    pub title: &'static str,
+    pub explained: &'static str,
+    /// The save line's.
+    pub status: &'static str,
+}
+
+/// Why node `id` has no text here: the server cannot read it, or it could not be asked and
+/// this device never opened it. Reactive.
+pub(crate) fn missing(id: Option<&str>) -> Missing {
+    if id.is_some_and(is) {
+        return Missing { title: TITLE, explained: EXPLAINED, status: STATUS };
+    }
+    Missing {
+        title: "This text isn\u{2019}t on this device",
+        explained: "PlotWeb could not be reached, and this text has not been opened here before. \
+                    It opens as soon as PlotWeb can be reached.",
+        status: "Not on this device",
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,12 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use wasm_bindgen::JsCast;
 use rinch::prelude::*;
 use rinch_core::use_store;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
+use plotweb_common::text_preset;
 use plotweb_common::{
     BetaFeedback, BetaReaderLink, Book,
     NoteTree,
@@ -9,20 +14,27 @@ use plotweb_common::{
 };
 
 use crate::api;
+use crate::chrome_settings::Bar;
 use crate::fonts;
+use crate::local_store::SurfaceId;
 use crate::pages::editor_utils;
 use crate::store::AppStore;
 
 mod beta_links;
+mod link_stop;
 mod binder;
 mod calendar_form;
-mod chrome_zone;
+mod bars;
+mod bars_model;
 mod columns;
 #[cfg(any(target_arch = "wasm32", test))]
 mod columns_motion;
 mod composing;
+mod connections;
+mod connections_layout;
 mod css;
 mod feedback;
+mod kept_here;
 mod flush;
 mod follow;
 mod duplicate;
@@ -33,6 +45,7 @@ mod modals;
 mod ms_filter;
 mod open_ms;
 mod panes_store;
+mod passages;
 pub(crate) use open_ms::query as manuscript_query;
 pub(crate) mod notes_filter;
 mod panes;
@@ -51,6 +64,7 @@ mod stage;
 mod stall;
 mod state;
 mod surface;
+mod tap_through;
 mod time_entry;
 mod views;
 mod ribbon;
@@ -74,6 +88,8 @@ enum BookPane {
     BetaReaders,
     /// The notes on a timeline (`panes::notes`).
     Timeline,
+    /// Who is joined to whom (`panes::connections`).
+    Connections,
     /// A node in the pane's editor, note mode (a role-less node: the note editor's tools).
     NoteEditor(String),
     History,
@@ -86,11 +102,25 @@ enum BookPane {
     Empty,
 }
 
+/// How long the server is waited for before the project opens from this device.
+const DEVICE_COPY_MS: u32 = 5_000;
+
+/// Open the project from what this device stores of it, if it can be.
+fn open_from_device(state: BookState, store: AppStore) {
+    crate::local_book::open_stored(&state.bid_signal.get(), store, move |book| {
+        if state.live() {
+            state.load_failed.set(false);
+            state.font_settings.set(book.font_settings.clone().unwrap_or_default());
+        }
+    });
+}
+
 /// Fetch the book, its chapters, notes and feedback, and open its structure document. If
 /// the server does not send the book or its chapters the page says so (`load_failed`), and
-/// all of it is asked for again, unless the answer was one that will not change.
+/// all of it is asked for again, unless the answer was one that will not change. Meanwhile
+/// the page shows what this device holds of the project, if it holds it.
 fn load_book(state: BookState, store: AppStore, tries: u32) {
-    let BookState { beta_links, beta_feedback, font_settings, bid_signal, .. } = state;
+    let BookState { font_settings, bid_signal, .. } = state;
     let bid = bid_signal.get();
     api::get::<Book>(&format!("/api/books/{}", bid), move |book_result| {
         if !state.live() {
@@ -103,6 +133,16 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                 // Loaded by the page's effect (every manuscript's, P9c), once the book is set.
                 let fs = book.font_settings.clone().unwrap_or_default();
                 font_settings.set(fs);
+                if crate::local_book::opened_here(&bid) {
+                    // Opened from this device while the server could not be asked: the
+                    // project stays as it is, and only what comes beside it is taken.
+                    crate::sync::note_cutover(&book.id, book.cutover, store);
+                    crate::local_book::caught_up(book, store);
+                    state.load_failed.set(false);
+                    load_feedback(state, bid);
+                    return;
+                }
+                crate::local_book::remember(&book);
                 // Before the signal that renders the page, not after: the gate is read
                 // from plain state rather than a signal (as the flag always was), so
                 // the render triggered by `current_book` has to see the answer already
@@ -113,6 +153,9 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                 Some(book)
             }
             Err(e) => {
+                if matches!(e.status, 403 | 404 | 410) {
+                    crate::local_book::forget_record(&bid);
+                }
                 failed = Some(e.status);
                 None
             }
@@ -128,7 +171,9 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
             // take an empty list harmlessly; the document cannot.
             let chapters = match ch_result {
                 Ok(chapters) => {
-                    store.chapters.set(chapters.clone());
+                    if !crate::local_book::opened_here(&bid) {
+                        store.chapters.set(chapters.clone());
+                    }
                     Some(chapters)
                 }
                 Err(e) => {
@@ -147,14 +192,18 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                 // account may not, or can no longer, open it (signed out, another account, the
                 // book deleted elsewhere), and that is what the page then shows.
                 Some(status)
-                    if crate::open_page::may_pass(status) && crate::local_book::reopen_held(&bid, store) =>
+                    if crate::open_page::may_pass(status)
+                        && (crate::local_book::opened_here(&bid) || crate::local_book::reopen_held(&bid, store)) =>
                 {
+                    crate::open_page::retry(state.page, tries, move || load_book(state, store, tries + 1));
                     return;
                 }
                 Some(status) => {
                     state.load_failed.set(true);
                     state.load_refused.set(!crate::open_page::may_pass(status));
                     if crate::open_page::may_pass(status) {
+                        // Not open in this session: from what this device stores, if it can.
+                        open_from_device(state, store);
                         crate::open_page::retry(state.page, tries, move || load_book(state, store, tries + 1));
                     }
                 }
@@ -166,6 +215,10 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
             let bid_book = bid.clone();
             crate::unreadable::get_notes(&format!("/api/books/{}/notes", bid), move |notes_result| {
                 if !state.live() {
+                    return;
+                }
+                // Opened from this device meanwhile: the project's own notes are shown.
+                if crate::local_book::opened_here(&bid_book) {
                     return;
                 }
                 state.notes_failed.set(notes_result.is_err());
@@ -189,22 +242,72 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                 }
             });
 
-            api::get::<Vec<BetaReaderLink>>(&format!("/api/books/{}/beta-links", bid), move |links_result| {
-                if !state.live() {
-                    return;
-                }
-                if let Ok(links) = links_result {
-                    beta_links.set(links);
-                }
-                api::get::<Vec<BetaFeedback>>(&format!("/api/books/{}/feedback", bid), move |fb_result| {
-                    if !state.live() {
-                        return;
-                    }
-                    if let Ok(fb) = fb_result {
-                        beta_feedback.set(fb);
-                    }
-                });
-            });
+            load_feedback(state, bid);
+        });
+    });
+}
+
+/// `pane` has no text to show for node `id`, which could not be asked for: open it again
+/// after a delay, unless it shows something else by then. `asked`: how often each was, and
+/// whether its timer runs.
+fn ask_again(
+    state: BookState,
+    store: AppStore,
+    pane: surface::PaneState,
+    id: String,
+    asked: Rc<RefCell<HashMap<(SurfaceId, String), (u32, bool)>>>,
+) {
+    let key = (pane.id, id);
+    let tries = {
+        let mut asked = asked.borrow_mut();
+        let (tries, waiting) = asked.entry(key.clone()).or_default();
+        if std::mem::replace(waiting, true) {
+            return;
+        }
+        *tries
+    };
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(crate::open_page::delay_ms(tries), move || {
+            if !state.live() {
+                return;
+            }
+            // Nothing is asked while the server has not said who is signed in.
+            let ask = !crate::session::unconfirmed();
+            asked.borrow_mut().insert(key.clone(), (if ask { tries.saturating_add(1) } else { tries }, false));
+            let waits = state.all_panes().iter().any(|p| p.id == pane.id)
+                && matches!(pane.view.get(), BookPane::Editor(id) | BookPane::NoteEditor(id) if id == key.1)
+                && crate::local_store::no_text(pane.id)
+                && !crate::unreadable::is(&key.1);
+            if !waits {
+                return;
+            }
+            if ask {
+                surface::reopen(state, store, pane);
+            } else {
+                ask_again(state, store, pane, key.1, asked);
+            }
+        })
+    });
+}
+
+/// The project's beta links, then its feedback.
+fn load_feedback(state: BookState, bid: String) {
+    let BookState { beta_links, beta_feedback, .. } = state;
+    api::get::<Vec<BetaReaderLink>>(&format!("/api/books/{}/beta-links", bid), move |links_result| {
+        if !state.live() {
+            return;
+        }
+        state.beta_links_unknown.set(links_result.is_err());
+        if let Ok(links) = links_result {
+            beta_links.set(links);
+        }
+        api::get::<Vec<BetaFeedback>>(&format!("/api/books/{}/feedback", bid), move |fb_result| {
+            if !state.live() {
+                return;
+            }
+            if let Ok(fb) = fb_result {
+                beta_feedback.set(fb);
+            }
         });
     });
 }
@@ -244,6 +347,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // Where the author left this project on this device (P9c, Q6).
     open_ms::restore(state);
     panes::timeline::restore(state);
+    panes::connections::restore(state);
     // The manuscript filter's result, once per write or filter change (P8d).
     ms_filter::install(state, store);
     // How much feedback waits on each manuscript.
@@ -309,12 +413,15 @@ pub fn book_page(book_id: String) -> NodeHandle {
 
     // A manuscript just made opens once the binder shows it (P9d).
     manuscripts::install(__scope, state, store);
+    beta_links::install(__scope, state, store);
 
     // The fonts of every manuscript the page can show (P9c): the book's, and each other
     // manuscript's own, as one set, so neither a scene nor a pane unloads another's.
     __scope.create_effect(move || {
         fonts::load_fonts(&open_ms::all_fonts(store));
     });
+    // And those of the text presets that what is shown here names.
+    __scope.create_effect(move || store.text_presets.with(fonts::follow_presets));
 
     // Whether anything here can be changed (see the field). Written only when that
     // changes, so nothing drawn under it is redrawn by an ordinary edit.
@@ -346,23 +453,26 @@ pub fn book_page(book_id: String) -> NodeHandle {
     });
 
     // A text the server could not read can be read again: a pane that had nothing to show
-    // for it opens it.
+    // for it opens it. So does one whose text could not be asked for, once it can.
+    let asked: Rc<RefCell<HashMap<(SurfaceId, String), (u32, bool)>>> = Rc::default();
     __scope.create_effect(move || {
-        let waiting: Vec<_> = state
-            .all_panes()
-            .into_iter()
-            .filter(|p| match p.view.get() {
-                BookPane::Editor(id) | BookPane::NoteEditor(id) => !crate::unreadable::is(&id),
-                _ => false,
-            })
-            .collect();
-        rinch_core::untracked(|| {
-            for p in waiting {
-                if crate::local_store::no_text(p.id) {
-                    surface::reopen(state, store, p);
-                }
+        store.reached.get();
+        for p in state.all_panes() {
+            let (BookPane::Editor(id) | BookPane::NoteEditor(id)) = p.view.get() else { continue };
+            if !crate::unreadable::is(&id) && rinch_core::untracked(|| crate::local_store::no_text(p.id)) {
+                rinch_core::untracked(|| surface::reopen(state, store, p));
             }
-        });
+        }
+    });
+    // Nor does the server have to have been away for long enough to be noticed: a text that
+    // did not come is asked for again by itself, ever more slowly.
+    __scope.create_effect(move || {
+        for p in state.all_panes() {
+            let (BookPane::Editor(id) | BookPane::NoteEditor(id)) = p.view.get() else { continue };
+            if crate::local_store::no_text(p.id) && !crate::unreadable::is(&id) {
+                ask_again(state, store, p, id, asked.clone());
+            }
+        }
     });
 
     // The "no text of its own" line (phase P, P7b) is about the node it was opened for:
@@ -415,14 +525,18 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }
     });
 
-    // The switch. Held in the store so the Typography pane can flip it from a
-    // pane that knows nothing about editors.
+    // The switch is each manuscript's (synced with the project), so each pane's editor
+    // follows what it shows: a scene its own manuscript, a note the pane's open one.
     __scope.create_effect(move || {
-        let enabled = store.spellcheck_enabled.get();
-        let handles: Vec<_> = state.all_panes().iter().map(|p| p.handle.get()).collect();
-        if let Some((first, rest)) = handles.split_first() {
-            crate::spell::plugin::set_enabled(first, enabled);
-            rest.iter().for_each(crate::spell::plugin::force_redraw);
+        let spelling = store.spelling.get();
+        for pane in state.all_panes() {
+            let node = match pane.view.get() {
+                BookPane::Editor(id) => Some(id),
+                _ => None,
+            };
+            let open = open_ms::current(state.at(pane), store);
+            let on = spelling.editor(node.as_deref(), open.as_deref());
+            crate::spell::plugin::set_switch(&pane.handle.get(), &pane.spell.get(), on);
         }
     });
 
@@ -458,6 +572,12 @@ pub fn book_page(book_id: String) -> NodeHandle {
     }));
 
     load_book(state, store, 0);
+    // The server may take its time, or hang: this device's copy opens meanwhile, if it has one.
+    rinch_core::reactive::unowned(|| rinch_core::set_timeout(DEVICE_COPY_MS, move || {
+        if state.live() && store.current_book.get().is_none() {
+            open_from_device(state, store);
+        }
+    }));
 
     // Connect WebSocket for real-time feedback
     {
@@ -492,6 +612,15 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 crate::ws::WsMessage::FeedbackDeleted { feedback_id } => {
                     beta_feedback.update(|list| list.retain(|f| f.id != feedback_id));
                 }
+                // Said, and fetched now if a pane has the note open (an open body
+                // otherwise asks every 20 s; a closed one has the sweep).
+                crate::ws::WsMessage::NoteWrittenByAgent { note_id, title, by } => {
+                    let bid = state.bid_signal.get();
+                    let body = crate::local_project::body_name(&bid, &note_id, crate::local_store::BodyKind::Note);
+                    crate::sync::send_now(&bid, &[body]);
+                    let title = if title.trim().is_empty() { "Untitled" } else { title.trim() };
+                    stage::say(state, format!("{by} (AI) wrote in the note \u{201c}{title}\u{201d}"));
+                }
             }
         });
         // Leaving the page closes it (one socket per page opened used to stay open, and
@@ -508,55 +637,21 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }
     };
 
-    // ── Chrome collapse while typing ─────────────────────────────
-    // Sidebar, editor header/toolbar and feedback rail fade (and on desktop
-    // the sidebar and feedback rail also collapse to zero width — CSS on
-    // `editor_writing`, see EDITOR_CSS / book/css.rs) while the author is
-    // actively typing, and return only on Escape or a pointer move into a
-    // reveal zone (`chrome_zone::in_reveal_zone` — a mousemove over the prose
-    // itself is a no-op, see that module) — no idle timer brings it back on
-    // its own, so the chrome stays out of the way for as long as the author
-    // keeps their eyes on the page. Driven off real edits (`EditorHandle::
-    // on_change`), not DOM `keydown`: `#editor-main` is rinch's own
-    // editor-view, not a `contenteditable`, so there is no native
-    // `input`/`keydown` to hang this on at the DOM level the way the
-    // reference mockup does.
-    let stop_writing = move || {
-        editor_writing.set(false);
-    };
-    // The workspace's node, once drawn: where the text is, for the pointer over it.
-    let workspace_node: Signal<Option<NodeHandle>> = Signal::new(None);
-    // Where the pointer last was, and the window's width then, while the chrome is faded:
-    // where it was reaching when it leaves the window.
-    let pointer_was: Signal<Option<(f64, f64, f64)>> = Signal::new(None);
-    let near_chrome = move |x: f64, y: f64, w: f64| {
-        if store.chrome_fade.get().fades_toolbar() {
-            chrome_zone::in_reveal_zone(x, y, w) || stage::reaching_for_a_strip(state, x, y)
-        } else {
-            // Only the sidebar is away: a reach for the toolbar or a pane's strip is not one.
-            chrome_zone::in_sidebar_zone(x, y, w, state.beside())
-        }
-    };
-    // A pointer moved to `(x, y)` while the author writes. `finger`: a tap's own move, which
-    // comes after the caret is placed.
-    let pointer_moved = move |x: f64, y: f64, w: f64, finger: bool| {
-        pointer_was.set((!finger).then_some((x, y, w)));
-        let near = near_chrome(x, y, w);
-        // Beside another pane the chrome fades in place and moves nothing.
-        let over_text = near
-            && !finger
-            && chrome_zone::chrome_moves_text(w)
-            && !state.beside()
-            && over_the_text(state, workspace_node, x, y);
-        if chrome_zone::is_reaching(x, y, w, near, over_text) {
+    // The collapsed bars (`bars`). What is drawn later is asked about Escape before them.
+    bars::install(__scope, state, store);
+
+    // A phone's row of stops is out of the way while the author writes (`stage::switcher_shown`),
+    // until they look up from the text: a tap or the pointer anywhere else.
+    let stop_writing = move || editor_writing.set_if_changed(false);
+    let pointer_moved = move |x: f64, y: f64| {
+        if editor_writing.get() && !over_the_text(state, x, y) {
             stop_writing();
         }
     };
 
-    // ── Set up Ctrl+S, Escape-to-return, and auto-save (once, on mount) ──
+    // ── Set up Ctrl+S, Escape and auto-save (once, on mount) ──
     if let Some(window) = crate::platform::window() {
-        // Ctrl+S — immediate save of the current chapter. Escape — bring the
-        // collapsed chrome back immediately.
+        // Ctrl+S — immediate save of the current chapter.
         // Both listeners below are `forget()`-ed, so they stay bound to `window`
         // for the life of the tab — including after this page's scope is gone.
         // Every signal they touch is freed at that point and `Signal::get()`
@@ -581,8 +676,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 panes::find::open(state, store, event.shift_key());
             } else if event.key() == "Escape" {
                 // Escape belongs to the find panel while it is open — closing it
-                // clears the highlights, which is the thing the author wants
-                // back first. The chrome-collapse escape still runs underneath.
+                // clears the highlights.
                 if panes::find::is_open(state) {
                     panes::find::close(state);
                 }
@@ -596,6 +690,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }) as Box<dyn FnMut(_)>);
         window.add_event_listener_with_callback("keydown", keydown.as_ref().unchecked_ref()).ok();
         keydown.forget();
+
+        // Before anything else hears a press: a tap is spent by what it opened.
+        tap_through::watch(state);
 
         // Before `composing` hears the press: what it writes narrows the sigil menu.
         let menu_press = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
@@ -619,7 +716,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         if state.split {
             // A phone's keyboard on the screen (P10f, §6.3): the visual viewport is much
             // shorter than the window. The stops' switcher is put away while it is up, and
-            // the chrome comes back when it goes down (the author has stopped typing).
+            // comes back when it goes down (the author has stopped typing).
             if let Some(viewport) = window.visual_viewport() {
                 let resized = wasm_bindgen::closure::Closure::wrap(Box::new(move |_: web_sys::Event| {
                     bail_if_stale!();
@@ -639,32 +736,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
             }
         }
 
-        // A tap's `mousemove` does not say it was a finger's; the pointer event before it does.
-        let finger_last = std::rc::Rc::new(std::cell::Cell::new(false));
-        let kind = wasm_bindgen::closure::Closure::wrap(Box::new({
-            let finger_last = finger_last.clone();
-            move |event: web_sys::Event| {
-                if let Some(pointer) = event.dyn_ref::<web_sys::PointerEvent>() {
-                    finger_last.set(pointer.pointer_type() == "touch");
-                }
-            }
-        }) as Box<dyn FnMut(_)>);
-        for name in ["pointerdown", "pointermove"] {
-            window.add_event_listener_with_callback_and_bool(name, kind.as_ref().unchecked_ref(), true).ok();
-        }
-        kind.forget();
-
-        // Pointer move — brings the chrome back, but only when it's a reach for
-        // the chrome itself (see `chrome_zone::in_reveal_zone`): a strip down the
-        // left edge (the sidebar), a band across the top (topbar/toolbar/"Notes
-        // here"), a strip down the right edge (the feedback rail). A move that
-        // stays over the prose — which is most of them, while reading back what
-        // was just typed, or on the way to a line — is a no-op. Only acts
-        // while collapsed (the `editor_writing.get()` check), so a mousemove
-        // while the chrome is already showing is a no-op rather than a signal
-        // write on every pixel of cursor travel. A layout shift from the
-        // collapse itself never fires this — `mousemove` only follows real
-        // pointer motion.
         let mousemove = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::MouseEvent| {
             bail_if_stale!();
             // A handle drag whose release was never heard (let go outside the window):
@@ -672,24 +743,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             if event.buttons() == 0 {
                 stage::end_resize(state);
             }
-            if !editor_writing.get() {
-                return;
-            }
-            // `inner_width` is read fresh on every move rather than cached: a
-            // window resize/rotate between two moves must not leave the zone
-            // computed against a stale width.
-            let Some(viewport_w) = crate::platform::window()
-                .and_then(|w| w.inner_width().ok())
-                .and_then(|v| v.as_f64())
-            else {
-                return;
-            };
-            pointer_moved(
-                event.client_x() as f64,
-                event.client_y() as f64,
-                viewport_w,
-                finger_last.get(),
-            );
+            pointer_moved(event.client_x() as f64, event.client_y() as f64);
         }) as Box<dyn FnMut(_)>);
         window.add_event_listener_with_callback("mousemove", mousemove.as_ref().unchecked_ref()).ok();
         mousemove.forget();
@@ -725,7 +779,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
     }
 
     // The panes' keys (§5.3): Ctrl+Alt+Left, Right, Up and Down the next pane over,
-    // Ctrl+Alt+Shift+Right and Down a split, Ctrl+Alt+W a close, Ctrl+Alt+F follow. On both
+    // Ctrl+Alt+Shift+Right and Down a split (Ctrl+Alt+H, J, K, U and Ctrl+Alt+Shift+J, K do
+    // the same where the system keeps the arrows), Ctrl+Alt+W a close, Ctrl+Alt+F follow. On both
     // targets through rinch's own listener, which is asked before the focused editor: its
     // Alt+Left and Ctrl+Left take the key, and the page's `window` listener above never
     // hears it.
@@ -736,8 +791,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // ── Native (desktop) key shortcuts ──────────────────────────
     // The block above is browser-only (`platform::window()` is `None` and
     // `Closure::wrap` aborts off-wasm), which left the desktop app with no
-    // Escape-to-reveal, Ctrl+S or Ctrl+F at all — and, with the chrome faded,
-    // no way back to the dashboard. `on_app_key` is rinch's own window-level key
+    // Escape, Ctrl+S or Ctrl+F at all. `on_app_key` is rinch's own window-level key
     // listener: it hears every press nothing focused has consumed, and is
     // released with this page's scope. Web keeps its `window` listener above
     // (it also handles Enter-in-find via the DOM), so this is native-only.
@@ -776,7 +830,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }
     });
 
-    // Auto-save on edit, and the chrome fade: each pane's editor's change hook
+    // Auto-save on edit: each pane's editor's change hook
     // (`surface::install`, above).
 
     // ── Book settings save ──────────────────────────────────────
@@ -785,7 +839,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         if title.trim().is_empty() {
             return;
         }
-        show_book_settings_modal.set(false);
+        state.book_settings_error.set(None);
         let bid = bid_signal.get();
         let desc = edit_book_desc.get();
         let cover = edit_book_cover.get();
@@ -802,6 +856,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
             &format!("/api/books/{}", bid),
             &req,
             move |result| {
+                // The sheet stays open, with what was typed, until the server has it.
+                if state.live() {
+                    match &result {
+                        Ok(_) => show_book_settings_modal.set(false),
+                        Err(e) => state.book_settings_error.set(Some(e.after("The settings were not saved."))),
+                    }
+                }
                 if result.is_ok() {
                     // Dual-write: update the dashboard's cached title/cover for this
                     // book in the local `user:` doc (updated_at preserved — the PUT
@@ -851,14 +912,14 @@ pub fn book_page(book_id: String) -> NodeHandle {
             div { class: "book-main-pane",
                 {topbar}
                 // Drawn one at a time (P10f, §6.2): the tabs above the pane in front.
-                if stage::switcher_shown(state, store, stage::Switcher::Tabs) {
+                if stage::switcher_shown(state, stage::Switcher::Tabs) {
                     {stage::render_switcher(__scope, state, store, stage::Switcher::Tabs)}
                 }
                 {stage::render(__scope, state, store, book_id.clone())}
                 {binder::render_move_to(__scope, state, store)}
                 // On a phone (§6.3): the stops along the bottom, away while the author
                 // writes.
-                if stage::switcher_shown(state, store, stage::Switcher::Stops) {
+                if stage::switcher_shown(state, stage::Switcher::Stops) {
                     {stage::render_switcher(__scope, state, store, stage::Switcher::Stops)}
                 }
             }
@@ -893,6 +954,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 {panes::typography::render(__scope, state, store, pane)}
                 {views::beta_readers(__scope, state, store, pane)}
                 {panes::notes::render(__scope, state, store, pane)}
+                {panes::connections::render(__scope, state, store, pane)}
                 {panes::history::render(__scope, state, store, pane)}
                 {panes::calendar::render(__scope, state, store, pane)}
             }
@@ -905,11 +967,14 @@ pub fn book_page(book_id: String) -> NodeHandle {
         Fragment {
             style { {css::TYPOGRAPHY_CSS} }
             style { {css::NOTES_CSS} }
+            style { {css::CONNECTIONS_CSS} }
             style { {css::BOOK_WORKSPACE_CSS} }
             style { {css::BINDER_CSS} }
             style { {crate::components::dialog::DIALOG_CSS} }
             style { {crate::components::sheet::SHEET_CSS} }
+            style { {link_stop::CSS} }
             style { {editor_utils::EDITOR_CSS} }
+            style { {bars::BARS_CSS} }
             style { {css::FIND_CSS} }
             // Editor font styles: the page's chrome follows the focused pane's
             // manuscript, and each pane's editor its own (P10b, §5.2 per pane).
@@ -920,6 +985,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     {move || pane_font_css(p.id, &open_ms::fonts_of(store, open_ms::fonts_root_of(state, store, p).as_deref()))}
                 }
             }
+            // The project's text presets, in whatever of the page shows a text: the editors of
+            // scenes and notes, an old version in History.
+            style { {move || store.text_presets.with(|p| text_preset::css(p, ".book-workspace"))} }
             if split {
                 style { {css::STAGE_CSS} }
             }
@@ -930,11 +998,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
             div {
                 class: {move || {
                     let mut c = "book-workspace".to_string();
-                    if editor_writing.get() {
-                        c.push_str(" is-writing");
-                    }
-                    if !store.chrome_fade.get().fades_toolbar() {
-                        c.push_str(" keeps-bars");
+                    if bars::collapsed(state, store, Bar::Sidebar) {
+                        c.push_str(" sidebar-away");
                     }
                     if state.read_only.get() {
                         c.push_str(" is-read-only");
@@ -942,36 +1007,19 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     if state.beside() {
                         c.push_str(" has-panes");
                     }
-                    if store.editor_columns.get() {
-                        c.push_str(" keeps-size");
-                    }
                     if stage::sheet(state) {
                         c.push_str(" has-rail");
                     }
                     c
                 }},
-                // Edge-reveal for the faded chrome on desktop (web has its
-                // `window` mousemove listener). The workspace fills the window,
-                // so its move coordinates are viewport coordinates.
+                // On the web by its `window` listener. The workspace fills the window, so its
+                // coordinates are the window's.
                 onmousemove: move || {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         bail_if_stale!();
-                        if !editor_writing.get() {
-                            return;
-                        }
                         let ctx = rinch_core::events::get_click_context();
-                        pointer_moved(ctx.mouse_x as f64, ctx.mouse_y as f64, ctx.viewport_width as f64, false);
-                    }
-                },
-                // Out of the window from beside its edge: pushed past the text, to the chrome.
-                onmouseleave: move || {
-                    bail_if_stale!();
-                    if editor_writing.get()
-                        && let Some((x, y, w)) = pointer_was.get()
-                        && near_chrome(x, y, w)
-                    {
-                        stop_writing();
+                        pointer_moved(ctx.mouse_x as f64, ctx.mouse_y as f64);
                     }
                 },
                 // ── Backdrop for mobile sidebar ──
@@ -989,12 +1037,19 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     onclick: move || store.sidebar_open.set(false),
                 }
 
-                // ── Sidebar ──
+                // ── Sidebar ── (collapsed, a handle along the edge: `bars`)
+                {bars::handle(__scope, state, store, bars::SIDEBAR)}
                 div {
+                    data-bar: bars::key(bars::SIDEBAR),
+                    onmouseenter: move || bars::pointer_came(state, store, bars::SIDEBAR),
+                    onmouseleave: move || bars::pointer_left(state, store, bars::SIDEBAR),
+                    onfocusin: move || bars::keyboard_came(state, store, bars::SIDEBAR, false),
+                    onfocusout: move || bars::keyboard_moved(state, store, bars::SIDEBAR),
+                    onkeydown: move |e: &KeyEventData| { bars::key_pressed(state, store, bars::SIDEBAR, e); false },
                     // A bottom sheet on a phone (P7c), one from the left beside several panes
                     // (P10c).
                     class: {move || {
-                        let mut c = "book-sidebar".to_string();
+                        let mut c = bars::class(state, store, bars::SIDEBAR, "book-sidebar");
                         if stage::sheet(state) {
                             c.push_str(" is-sheet");
                         }
@@ -1016,6 +1071,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                                 edit_book_title.set(b.title.clone());
                                 edit_book_desc.set(b.description.clone());
                                 edit_book_cover.set(b.cover_image.clone());
+                                state.book_settings_error.set(None);
                                 show_book_settings_modal.set(true);
                             }
                         },
@@ -1089,6 +1145,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
                             {tools::tool(__scope, "Theme", TablerIcon::Moon, move || tools::toggle_theme(store))}
                         }
                         {tools::tool(__scope, "All projects", TablerIcon::Home, move || tools::all_projects(state, store))}
+                        // Not a sheet's, which is closed instead (a phone's: CSS).
+                        if !stage::sheet(state) {
+                            {bars::toggle(__scope, state, store, bars::SIDEBAR, "tool sidebar-toggle")}
+                        }
                     }
                 }
 
@@ -1127,7 +1187,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             {panes::find::render(__scope, state, store)}
         }
     };
-    workspace_node.set(page_node.query_selector(".book-workspace"));
+    state.workspace.set(page_node.query_selector(".book-workspace"));
     if split && let Some(workspace) = page_node.query_selector(".book-workspace") {
         // How much room there is for the columns, the binder included (§6.1).
         let bounds = workspace.bounds_signal();
@@ -1142,9 +1202,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
 }
 
 /// Whether `(x, y)` in the window is over the text of the pane the author writes in.
-fn over_the_text(state: BookState, workspace: Signal<Option<NodeHandle>>, x: f64, y: f64) -> bool {
+fn over_the_text(state: BookState, x: f64, y: f64) -> bool {
     let text = format!(".editor-content[data-surface=\"{}\"] [data-pm-editor]", state.focused().id);
-    workspace
+    state
+        .workspace
         .get()
         .and_then(|w| w.query_selector(&text))
         .and_then(|text| text.bounding_rect())
@@ -1160,6 +1221,7 @@ fn render_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) -> 
     let binder = tools::tool(__scope, "Binder", TablerIcon::LayoutSidebar, move || store.sidebar_open.update(|o| *o = !*o));
     let layout = tools::tool(__scope, "Layout", TablerIcon::LayoutGrid, move || tools::toggle_presets(state));
     let timeline = tools::tool(__scope, "Timeline", TablerIcon::Timeline, move || tools::timeline(state, store));
+    let connections = tools::tool(__scope, "Connections", TablerIcon::Affiliate, move || tools::connections(state, store));
     let typography = tools::tool(__scope, "Typography", TablerIcon::Typography, move || tools::typography(state, store));
     let manuscript = tools::tool(__scope, "New manuscript", TablerIcon::Books, move || manuscripts::open_new(state, store));
     let readers = tools::tool(__scope, "Beta readers", TablerIcon::Users, move || tools::beta_readers(state, store, None));
@@ -1176,6 +1238,7 @@ fn render_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) -> 
             {layout}
             div { class: "rail-group", style: {move || writes()},
                 {timeline}
+                {connections}
                 {typography}
                 {manuscript}
             }
@@ -1203,7 +1266,7 @@ fn page_font_css(fs: &plotweb_common::FontSettings) -> String {
     let h1 = fs.h1.as_deref().unwrap_or("Macondo Swash Caps");
     let body = fs.body.as_deref().unwrap_or("Playwrite DE Grund");
     format!(
-        ".book-workspace {{ --rinch-font-family: '{body}', serif; font-family: '{body}', serif; }}
+        ".book-workspace {{ --rinch-font-family: '{body}', serif; font-family: '{body}', serif; --pw-text-font: '{body}', serif; }}
          .book-workspace h1, .book-workspace h2,
          .book-workspace h3, .book-workspace h4,
          .book-workspace h5, .book-workspace h6,
@@ -1211,7 +1274,7 @@ fn page_font_css(fs: &plotweb_common::FontSettings) -> String {
          .book-workspace .book-sidebar-title,
          .book-workspace .ws-book-title,
          .book-workspace .brow-wrap.ms .btitle,
-         .book-workspace .manuscript-view .mv-stack {{ font-family: '{h1}', cursive; }}
+         .book-workspace .manuscript-view .mv-stack {{ font-family: '{h1}', cursive; --pw-text-font: '{h1}', cursive; }}
          .book-workspace .editor-topbar .rinch-text,
          .book-workspace .editor-topbar .editor-title-input input {{ font-family: '{h1}', cursive; }}"
     )
@@ -1226,6 +1289,9 @@ fn page_font_css(fs: &plotweb_common::FontSettings) -> String {
 /// otherwise win — hence the wrapper ids, and the pane's attribute before them. That
 /// attribute raises these rules above EDITOR_CSS's own centred/right-aligned paragraph
 /// rule (`text-indent: 0`), so that rule is repeated here at the same specificity, after.
+///
+/// Every font given to text is also `--pw-text-font`: what stands in for a text preset's font
+/// that is not there (`plotweb_common::text_preset::AROUND_VAR`).
 fn pane_font_css(pane: u32, fs: &plotweb_common::FontSettings) -> String {
     let h1 = fs.h1.as_deref().unwrap_or("Macondo Swash Caps");
     let h2 = fs.h2.as_deref().unwrap_or("Macondo Swash Caps");
@@ -1246,13 +1312,13 @@ fn pane_font_css(pane: u32, fs: &plotweb_common::FontSettings) -> String {
             .join(",\n")
     };
     format!(
-        "[data-pane=\"{pane}\"] .editor-content {{ font-family: '{body}', serif; }}
+        "[data-pane=\"{pane}\"] .editor-content {{ font-family: '{body}', serif; --pw-text-font: '{body}', serif; }}
          {p} {{ margin: 0 0 {p_spacing}px 0; text-indent: {p_indent}px; }}
-         {h1s} {{ font-family: '{h1}', cursive; text-indent: {h_indent}px; }}
-         {h2s} {{ font-family: '{h2}', cursive; text-indent: {h_indent}px; }}
-         {h3s} {{ font-family: '{h3}', cursive; text-indent: {h_indent}px; }}
-         {bq} {{ font-family: '{quote}', serif; }}
-         {code_sel} {{ font-family: '{code}', monospace; }}
+         {h1s} {{ font-family: '{h1}', cursive; --pw-text-font: '{h1}', cursive; text-indent: {h_indent}px; }}
+         {h2s} {{ font-family: '{h2}', cursive; --pw-text-font: '{h2}', cursive; text-indent: {h_indent}px; }}
+         {h3s} {{ font-family: '{h3}', cursive; --pw-text-font: '{h3}', cursive; text-indent: {h_indent}px; }}
+         {bq} {{ font-family: '{quote}', serif; --pw-text-font: '{quote}', serif; }}
+         {code_sel} {{ font-family: '{code}', monospace; --pw-text-font: '{code}', monospace; }}
          {aligned} {{ text-indent: 0; }}",
         p = ed("p"),
         h1s = ed("h1"),

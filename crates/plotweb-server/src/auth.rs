@@ -9,6 +9,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tower_sessions::Session;
 
+use crate::session_renewal::{Lease, LEASE_KEY};
+
 pub(crate) const USER_ID_KEY: &str = "user_id";
 
 pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
@@ -46,13 +48,18 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 /// Sign `user_id` in on `session` (login, register). The session gets a new id first:
 /// an id from before the sign-in (another account's, one an attacker planted, or the one a
 /// sign-out still on its way names) never carries the account signed in now, and a late
-/// sign-out for the session before cannot end this one.
-pub async fn set_session_user(session: &Session, user_id: &str) {
+/// sign-out for the session before cannot end this one. `remembered`: it is to outlive the
+/// browser, and is renewed as such ([`crate::session_renewal`]).
+pub async fn set_session_user(session: &Session, user_id: &str, remembered: bool) {
+    if !remembered {
+        session.set_expiry(Some(tower_sessions::Expiry::OnSessionEnd));
+    }
     session.cycle_id().await.ok();
     session
         .insert(USER_ID_KEY, user_id.to_string())
         .await
         .ok();
+    session.insert(LEASE_KEY, Lease::new(remembered)).await.ok();
 }
 
 /// End the session, if there is one. Returns whether a signed-in session was ended (the
@@ -69,7 +76,7 @@ pub async fn clear_session(session: &Session) -> bool {
 pub struct SessionEnded;
 
 /// The session cookie's name (tower-sessions' default).
-const SESSION_COOKIE: &str = "id";
+pub(crate) const SESSION_COOKIE: &str = "id";
 
 /// Outside the session layer: an answer removes the browser's session cookie only if its
 /// request ended a session ([`SessionEnded`], a sign-out).

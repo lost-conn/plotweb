@@ -1,91 +1,100 @@
-//! What fades while the author writes, remembered **per device**.
+//! Which of the page's bars are collapsed, remembered **per device** like
+//! [`crate::panes_settings`]: how much room the sidebar, the header and the toolbar may take
+//! is a property of the screen the author is looking at, not of who they are.
 //!
-//! Like [`crate::spell::settings`], deliberately not an account setting: whether
-//! the sidebar/toolbar/topbar should get out of the way while typing is a property
-//! of the screen the author is looking at (a cramped laptop wants the extra room;
-//! a wide desktop monitor may not) rather than of who they are. Lives in
-//! [`rinch_storage`] next to the spellcheck switch and the dictionary cache, under
-//! `chrome/v1/fade`.
+//! None until the author collapses one. How a collapsed bar behaves is
+//! `pages::book::bars_model`. On the web in `localStorage`, so the page knows before it draws
+//! and nothing jumps; on the desktop in the device's store, read by the first poll.
 //!
-//! Default **both** (the sidebar and the toolbar) — the same "discover the switch by being
-//! shown one, not by going looking for it" reasoning as the spellcheck switch.
-//!
-//! The values share the key the on/off switch used: "1" (and nothing stored) is both,
-//! "0" is nothing, "sidebar" is the sidebar only. An older build reads anything but "0"
-//! as on, so it shows "sidebar" as both.
+//! `chrome/v1/fade`, what used to fade while the author wrote, is not read any more.
 
-use crate::local_store::{backend, spawn};
 use crate::store::AppStore;
 
-/// What gets out of the way while the author types.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ChromeFade {
-    /// The sidebar, the toolbar and the editor's header.
-    #[default]
-    Both,
-    /// The sidebar (and the tools rail that stands for it); the rest stays.
+/// The per-device key. Versioned like the other switches'.
+const KEY: &str = "chrome/v2/collapsed";
+
+/// A bar of the book page that can be collapsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Bar {
     Sidebar,
-    Nothing,
+    /// The header of a scene or a note, in every pane at once.
+    Header,
+    /// The formatting toolbar, in every pane at once.
+    Toolbar,
 }
 
-impl ChromeFade {
-    /// The value kept on this device, and the picker's.
-    pub fn value(self) -> &'static str {
+impl Bar {
+    pub const ALL: [Bar; 3] = [Bar::Sidebar, Bar::Header, Bar::Toolbar];
+
+    /// What it is called: on its buttons, in the page's attributes and where it is kept.
+    pub fn name(self) -> &'static str {
         match self {
-            ChromeFade::Both => "1",
-            ChromeFade::Sidebar => "sidebar",
-            ChromeFade::Nothing => "0",
+            Bar::Sidebar => "sidebar",
+            Bar::Header => "header",
+            Bar::Toolbar => "toolbar",
         }
-    }
-
-    /// Anything unknown is the default: a corrupt byte should not silently change a
-    /// feature the author never touched.
-    pub fn from_value(value: &[u8]) -> Self {
-        match value {
-            b"0" => ChromeFade::Nothing,
-            b"sidebar" => ChromeFade::Sidebar,
-            _ => ChromeFade::Both,
-        }
-    }
-
-    /// Whether typing fades anything.
-    pub fn fades(self) -> bool {
-        self != ChromeFade::Nothing
-    }
-
-    /// Whether the toolbar and what else belongs to the editor fade too.
-    pub fn fades_toolbar(self) -> bool {
-        self == ChromeFade::Both
     }
 }
 
-/// The per-device key. Versioned like the spellcheck switch's, so a future change
-/// of shape is a new key rather than a migration.
-const KEY: &str = "chrome/v1/fade";
+/// The bars this device has collapsed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Collapsed([bool; 3]);
 
-/// Read the choice off this device and publish it to `store.chrome_fade`.
-///
-/// A device that has never been asked (and one whose storage is unavailable) keeps
-/// the default.
+impl Collapsed {
+    pub fn has(self, bar: Bar) -> bool {
+        self.0[bar as usize]
+    }
+
+    pub fn with(mut self, bar: Bar, collapsed: bool) -> Self {
+        self.0[bar as usize] = collapsed;
+        self
+    }
+
+    /// As kept: the names of the collapsed ones.
+    fn value(self) -> String {
+        Bar::ALL.into_iter().filter(|b| self.has(*b)).map(Bar::name).collect::<Vec<_>>().join(",")
+    }
+
+    /// A name this build does not know collapses nothing.
+    fn from_value(value: &str) -> Self {
+        Bar::ALL.into_iter().fold(Self::default(), |c, bar| c.with(bar, value.split(',').any(|n| n == bar.name())))
+    }
+}
+
+/// Read the choice off this device into `store.collapsed`.
 pub fn hydrate(store: AppStore) {
-    spawn(async move {
-        let Ok(backend) = backend().await else { return };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let stored = crate::platform::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|s| s.get_item(KEY).ok().flatten());
+        store.collapsed.set(Collapsed::from_value(&stored.unwrap_or_default()));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::local_store::spawn(async move {
+        let Ok(backend) = crate::local_store::backend().await else { return };
         match backend.get(KEY).await {
-            Ok(Some(stored)) => store.chrome_fade.set(ChromeFade::from_value(&stored)),
-            Ok(None) => {}
-            Err(e) => log::warn!("chrome: could not read the chrome-fade choice: {e}"),
+            Ok(stored) => {
+                let stored = stored.unwrap_or_default();
+                store.collapsed.set(Collapsed::from_value(&String::from_utf8_lossy(&stored)));
+            }
+            Err(e) => log::warn!("chrome: could not read the collapsed bars: {e}"),
         }
     });
 }
 
-/// Remember the choice on this device. Fire-and-forget: the signal was already
-/// updated by the caller, and a failed write costs the author one extra click next
-/// session.
-pub fn persist(fade: ChromeFade) {
-    spawn(async move {
-        let Ok(backend) = backend().await else { return };
-        if let Err(e) = backend.put(KEY, fade.value().as_bytes()).await {
-            log::warn!("chrome: could not save the chrome-fade choice: {e}");
+/// Remember the choice on this device. Fire and forget, as the other switches.
+pub fn persist(collapsed: Collapsed) {
+    let value = collapsed.value();
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = crate::platform::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item(KEY, &value);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::local_store::spawn(async move {
+        let Ok(backend) = crate::local_store::backend().await else { return };
+        if let Err(e) = backend.put(KEY, value.as_bytes()).await {
+            log::warn!("chrome: could not save the collapsed bars: {e}");
         }
     });
 }
@@ -95,23 +104,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_the_switch_stored_is_kept() {
-        assert_eq!(ChromeFade::from_value(b"1"), ChromeFade::Both);
-        assert_eq!(ChromeFade::from_value(b"0"), ChromeFade::Nothing);
-    }
-
-    #[test]
-    fn the_sidebar_only_choice_reads_back_and_is_not_off_to_an_older_build() {
-        let kept = ChromeFade::Sidebar.value();
-        assert_eq!(ChromeFade::from_value(kept.as_bytes()), ChromeFade::Sidebar);
-        assert_ne!(kept, "0");
-    }
-
-    #[test]
-    fn an_unknown_value_is_the_default() {
-        for value in [&b""[..], b"2", b"Sidebar", b"\xff"] {
-            assert_eq!(ChromeFade::from_value(value), ChromeFade::default());
+    fn every_choice_reads_back() {
+        for n in 0..8 {
+            let c = Bar::ALL.into_iter().fold(Collapsed::default(), |c, b| c.with(b, n & (1 << b as usize) != 0));
+            assert_eq!(Collapsed::from_value(&c.value()), c);
         }
-        assert_eq!(ChromeFade::default(), ChromeFade::Both);
+    }
+
+    #[test]
+    fn nothing_is_collapsed_until_it_is_asked_for() {
+        for value in ["", "1", "0", "sidebars", "footer"] {
+            assert_eq!(Collapsed::from_value(value), Collapsed::default(), "{value:?}");
+        }
+        assert_eq!(Collapsed::from_value("footer,toolbar"), Collapsed::default().with(Bar::Toolbar, true));
+    }
+
+    #[test]
+    fn the_desktop_keeps_it_and_does_not_read_what_used_to_fade() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::local_store::use_test_backend(std::rc::Rc::new(rinch_storage::FsStore::open(dir.path()).unwrap()));
+        crate::local_store::spawn(async {
+            crate::local_store::backend().await.unwrap().put("chrome/v1/fade", b"sidebar").await.unwrap();
+        });
+        let store = AppStore::new();
+        hydrate(store);
+        assert_eq!(store.collapsed.get(), Collapsed::default());
+        let kept = Collapsed::default().with(Bar::Sidebar, true).with(Bar::Toolbar, true);
+        persist(kept);
+        hydrate(store);
+        assert_eq!(store.collapsed.get(), kept, "read by the time `hydrate` returns");
     }
 }

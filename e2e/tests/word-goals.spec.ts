@@ -1,6 +1,6 @@
 import { expect, Page, test } from "@playwright/test";
 import { addChapter, openChapter, openSheet, unsentLabels } from "./helpers";
-import { binderBook, chrome, dismissToast, menu, row, showSettings } from "./binder-helpers";
+import { binderBook, dismissToast, menu, row, showSettings } from "./binder-helpers";
 
 /**
  * Word count goals: an optional daily and weekly goal of a manuscript, set in its view and
@@ -29,7 +29,6 @@ async function shot(page: Page, name: string) {
 }
 
 async function openManuscript(page: Page, title: string) {
-  await chrome(page);
   await openSheet(page);
   await row(page, title).locator(".brow").click();
   await expect(view(page)).toBeVisible();
@@ -68,7 +67,6 @@ async function toEnd(page: Page) {
 async function leaveAndReturn(page: Page, bookId: string) {
   // The prose itself reaches the device's store a moment after it is typed.
   await page.waitForTimeout(1500);
-  await chrome(page);
   await page.goto("/");
   await page.goto(`/project/${bookId}`);
   await expect(row(page, "Harbour")).toBeAttached({ timeout: 30_000 });
@@ -89,7 +87,6 @@ test("with no goal nothing is shown, and typing writes no project", async ({ pag
   // Past the scene's own save (3 s) and sync's debounce, then the ways out of the page.
   await page.waitForTimeout(6000);
   await expect(page.locator(".editor-word-count")).toHaveText("14 words");
-  await chrome(page);
   await shot(page, "footer-no-goal");
   await expect(goalLine(page)).toHaveCount(0);
   const kept = () => page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("plotweb_word_goal")));
@@ -121,7 +118,6 @@ test("a daily goal counts what is written, both ways of counting, and goes when 
   await expect(goalLine(page)).toHaveText("0 of 500 today");
   await write(page, " Two boats came in late");
   await expect(goalLine(page)).toHaveText("5 of 500 today");
-  await chrome(page);
   await shot(page, "footer-goal");
 
   // Cut three words: net goes down with them.
@@ -221,7 +217,6 @@ test("on a phone it is set in the manuscript view and shown in the footer", asyn
   await openChapter(page, "Harbour");
   await write(page, "The gulls kept");
   await expect(goalLine(page)).toHaveText(/^3 of 1,000 today\s*3 of 12,000 this week$/);
-  await chrome(page);
   await shot(page, "phone-footer");
   for (const part of await page.locator(".editor-word-count, .editor-goal, .goal-part, .save-indicator").all()) {
     const box = await part.boundingBox();

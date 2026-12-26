@@ -2,6 +2,7 @@ use rinch::prelude::*;
 use rinch_core::use_store;
 
 use crate::store::{AppStore, Route};
+use crate::session::Phase;
 
 /// The design scales that do not change with the theme.
 ///
@@ -117,6 +118,7 @@ fn warm_overrides(dark: bool) -> String {
   --pw-wash: rgba(32, 201, 151, 0.13);
   --pw-event: #5b3d1e;
   --pw-event-hover: #74502a;
+  --pw-join: #6b625a;
   --pw-life: rgba(231, 224, 216, 0.13);
   --pw-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
   --pw-shadow-2: 0 4px 16px -2px rgba(0, 0, 0, 0.55);
@@ -137,6 +139,7 @@ fn warm_overrides(dark: bool) -> String {
   --pw-wash: rgba(18, 184, 134, 0.11);
   --pw-event: #f8d9c6;
   --pw-event-hover: #f3c5a9;
+  --pw-join: #b3a698;
   --pw-life: rgba(110, 90, 70, 0.17);
   --pw-shadow-1: 0 1px 2px rgba(60, 45, 30, 0.07);
   --pw-shadow-2: 0 4px 16px -2px rgba(60, 45, 30, 0.13);
@@ -163,6 +166,7 @@ pub(crate) const APP_SHELL_CSS: &str = r#"
 html, body {
     height: 100dvh;
     font-family: var(--rinch-font-family);
+    --pw-text-font: var(--rinch-font-family);
     background: var(--rinch-color-body);
     color: var(--rinch-color-text);
     overflow: hidden;
@@ -172,6 +176,7 @@ html, body {
 
 h1, h2, h3, h4, h5, h6, .rinch-title {
     font-family: 'Macondo Swash Caps', cursive;
+    --pw-text-font: 'Macondo Swash Caps', cursive;
 }
 
 /* ── Auth Pages ────────────────────────────────────────── */
@@ -528,9 +533,10 @@ fn rescue_banner(store: AppStore) -> NodeHandle {
 
             span {
                 {move || {
-                    let n = store.rescued.get().len();
-                    let what = if n == 1 { "a copy" } else { "copies" };
-                    format!("This device kept {what} of work that never reached the server ({n}).")
+                    let all = store.rescued.get();
+                    let unopened =
+                        all.iter().filter(|(d, s)| crate::local_store::rescue_does_not_open(d, s)).count();
+                    rescue_message(all.len() - unopened, unopened)
                 }}
             }
 
@@ -543,6 +549,36 @@ fn rescue_banner(store: AppStore) -> NodeHandle {
                 }
             }
         }
+    }
+}
+
+/// The banner's sentence for `shown` copies that can be read, and `unopened` that cannot
+/// (`local_store::rescue_does_not_open`).
+fn rescue_message(shown: usize, unopened: usize) -> String {
+    let what = |n: usize| if n == 1 { "a copy" } else { "copies" };
+    let mut said = Vec::new();
+    if shown > 0 {
+        said.push(format!("This device kept {} of work that never reached the server ({shown}).", what(shown)));
+    }
+    if unopened > 0 {
+        said.push(format!(
+            "This version of PlotWeb can\u{2019}t open {} of your work stored on this device, and kept {} unchanged ({unopened}). \
+             A newer version may be able to show {}.",
+            what(unopened),
+            if unopened == 1 { "it" } else { "them" },
+            if unopened == 1 { "it" } else { "them" },
+        ));
+    }
+    said.join(" ")
+}
+
+/// What the viewer says above a copy, by whether it opens here.
+fn rescue_about(opens: bool) -> &'static str {
+    if opens {
+        "This text was in this browser when the server replaced the document. Copy anything you still want, then discard it."
+    } else {
+        "This version of PlotWeb can\u{2019}t open this copy, or not all of it, so it is kept exactly as it was stored. \
+         A newer version may be able to show it: don\u{2019}t discard it if text of yours is missing."
     }
 }
 
@@ -578,7 +614,9 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                     div { style: "font-weight: 600;", "Kept on this device" }
                     div {
                         style: "font-size: 13px; color: var(--rinch-color-dimmed); margin-top: 2px;",
-                        "This text was in this browser when the server replaced the document. Copy anything you still want, then discard it."
+                        {move || rescue_about(
+                            !store.rescue_open.get().is_some_and(|(d, s)| crate::local_store::rescue_does_not_open(&d, &s)),
+                        )}
                     }
                 }
 
@@ -588,9 +626,13 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                         let Some(json) = store.rescue_text.get() else {
                             return String::new();
                         };
-                        let Some((doc_id, _)) = store.rescue_open.get() else {
+                        let Some((doc_id, slot)) = store.rescue_open.get() else {
                             return String::new();
                         };
+                        // Nothing is shown, so there is nothing to say of it.
+                        if json.is_empty() {
+                            return String::new();
+                        }
                         if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
                             return "This device's chapters and notes for the project, as they were \
                                     when its changes could not be synced. Redo what is missing."
@@ -612,6 +654,9 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                             .filter(|p| !live.iter().any(|l| l.contains(p.as_str())))
                             .count();
                         match only_here {
+                            0 if crate::local_store::rescue_does_not_open(&doc_id, &slot) => {
+                                "What can be read of this copy is already in the chapter.".to_string()
+                            }
                             0 => "Everything in this copy is already in the chapter — \
                                   nothing here is missing from it."
                                 .to_string(),
@@ -628,7 +673,7 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                     match store.rescue_text.get() {
                         None => div { "Reading…" },
                         Some(json) if json.is_empty() => div {
-                            "This copy could not be projected back to text. The bytes are still stored on this device."
+                            "This copy can\u{2019}t be shown. It is still stored on this device."
                         },
                         Some(_) => div {
                             for (para, only_here) in rescue_rows(&store) {
@@ -677,6 +722,17 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
 #[cfg(test)]
 mod rescue_comparison {
     use super::*;
+
+    #[test]
+    fn a_copy_that_does_not_open_is_not_called_unsent() {
+        assert_eq!(rescue_message(2, 0), "This device kept copies of work that never reached the server (2).");
+        assert_eq!(
+            rescue_message(0, 1),
+            "This version of PlotWeb can\u{2019}t open a copy of your work stored on this device, and kept it \
+             unchanged (1). A newer version may be able to show it."
+        );
+        assert!(rescue_message(1, 1).starts_with("This device kept a copy of work that never reached the server (1). This"));
+    }
 
     /// The viewer's job is to show what the chapter is missing, not to dump text. A
     /// rescue whose every paragraph is already in the chapter has nothing to act on;
@@ -832,9 +888,55 @@ fn not_stored_banner(store: AppStore) -> NodeHandle {
     }
 }
 
+/// Opened from this device, the server not having answered yet (`crate::session`): what the
+/// author writes stays here meanwhile. Gone once it answers.
+#[component]
+fn offline_banner() -> NodeHandle {
+    rsx! {
+        div {
+            id: "opened-offline",
+            role: "status",
+            style: "background: #3F3A5C; color: #F3F0FF; padding: 10px 16px; font-size: 14px;",
+            "PlotWeb can\u{2019}t be reached. This is the copy on this device: you can go on writing, \
+             and it is sent once PlotWeb answers."
+        }
+    }
+}
+
+/// The server answered, after the app was opened without it, that nobody is signed in. The
+/// open work stays; it goes once the author signs in.
+#[component]
+fn session_ended_banner() -> NodeHandle {
+    rsx! {
+        div {
+            id: "session-ended",
+            role: "status",
+            style: "background: #5C3A3A; color: #FFF3F0; padding: 10px 16px; display: flex; align-items: center; gap: 12px; font-size: 14px; flex-wrap: wrap;",
+            span { "You have been signed out. What you write is kept on this device, and sent once you sign in again." }
+            button {
+                style: "background: transparent; color: #FFF3F0; border: 1px solid #FFF3F0; border-radius: 4px; padding: 3px 10px; cursor: pointer; font-size: 13px;",
+                onclick: move || crate::router::navigate(Route::Login),
+                "Sign in"
+            }
+        }
+    }
+}
+
+/// The route on screen. Two are equal only where the page stays as it is
+/// ([`Route::is_page_of`]); setting any other builds its page, the same one again too.
+#[derive(Clone)]
+struct Shown(Route);
+
+impl PartialEq for Shown {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_page_of(&other.0)
+    }
+}
+
 #[component]
 pub fn app_shell() -> NodeHandle {
     let store = use_store::<AppStore>();
+    let shown = Memo::new(move || Shown(crate::router::guard(store, store.current_route.get())));
 
     rsx! {
         Fragment {
@@ -851,6 +953,12 @@ pub fn app_shell() -> NodeHandle {
                 }
                 if store.rescue_open.get().is_some() {
                     {rescue_viewer(__scope, store)}
+                }
+                if store.session.get() == Phase::Offline && store.current_route.get().needs_account() {
+                    {offline_banner(__scope)}
+                }
+                if store.session.get() == Phase::Ended && store.current_route.get().needs_account() {
+                    {session_ended_banner(__scope)}
                 }
                 if store
                     .current_book
@@ -873,7 +981,7 @@ pub fn app_shell() -> NodeHandle {
 
                 // An account's own pages are shown only to whoever is signed in, however
                 // the route got here (Back, a link, a retry): `router::guard`.
-                match crate::router::guard(store, store.current_route.get()) {
+                match shown.get().0 {
                     Route::Login => div {
                         style: "flex: 1; min-height: 0; overflow-y: auto;",
                         {crate::pages::login::login_page(__scope)}
@@ -927,7 +1035,7 @@ pub fn app_shell() -> NodeHandle {
                         style: "flex: 1; min-height: 0; overflow: hidden;",
                         {crate::pages::book::book_page(__scope, _id)}
                     },
-                    Route::Reader(_token) => div {
+                    Route::Reader(_token) | Route::ReaderFeedback(_token) => div {
                         class: "shell-route",
                         style: "flex: 1; min-height: 0; overflow: hidden;",
                         {crate::pages::reader::reader_page(__scope, _token)}

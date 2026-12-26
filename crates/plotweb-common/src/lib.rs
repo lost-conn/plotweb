@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub mod client;
 pub mod markdown;
 pub mod reports;
+pub mod text_preset;
 pub use markdown::markdown_to_html;
 
 /// Custom deserializer for `Option<Option<T>>` fields in update requests.
@@ -370,7 +371,7 @@ pub struct ReorderChaptersRequest {
 
 // ── Beta Reader ──
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BetaReaderLink {
     pub id: String,
     pub book_id: String,
@@ -392,12 +393,46 @@ pub struct BetaReaderLink {
     /// Its reader may download the book ([`BetaReaderView::downloads`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_downloads: bool,
+    /// How far it reads, in the words of its manuscript; absent for a link with no limit,
+    /// and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<LinkLimit>,
+}
+
+/// A limited beta link's stop ([`link_limit`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LinkLimit {
+    /// The chapter or scene chosen; absent for a count
+    /// ([`BetaReaderLink::max_chapter_index`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// The title of what it stops after now; absent when nothing is readable, or when that
+    /// could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// The chosen one's title, once it is gone from the manuscript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<String>,
+}
+
+/// A place a beta link may stop at: `GET /api/books/{id}/beta-links/{link}/outline`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LinkPlace {
+    pub id: String,
+    pub title: String,
+    /// 1 for the manuscript's top level.
+    pub depth: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateBetaLinkRequest {
     pub reader_name: String,
+    /// The first so many of its top level (a place, from 0). Beside a `limit_node` it is
+    /// what a server from before there were nodes goes by, and says no more than it.
     pub max_chapter_index: Option<i64>,
+    /// The chapter or scene its reader may read up to, and it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_node: Option<String>,
     #[serde(default)]
     pub pinned_commit: Option<String>,
     #[serde(default)]
@@ -425,6 +460,9 @@ pub struct UpdateBetaLinkRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub max_chapter_index: Option<Option<i64>>,
+    /// As [`CreateBetaLinkRequest::limit_node`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
     #[serde(
@@ -468,6 +506,10 @@ pub struct BetaFeedback {
     /// anything written before agents could comment, which were all readers.
     #[serde(default = "default_feedback_source")]
     pub source: String,
+    /// Where its passage is in the text's document. The author's only, and only while that
+    /// document is the one it was made in; without it the quote is searched for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<feedback_place::FeedbackAnchor>,
 }
 
 /// What a live beta link answers (403) while its manuscript is in the trash (phase P,
@@ -500,6 +542,10 @@ pub struct CreateBetaFeedbackRequest {
     pub selected_text: String,
     pub context_block: String,
     pub comment: String,
+    /// Where in the section's text, as this reader has it, the words were selected. Older
+    /// clients do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<feedback_place::TextSpot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -545,6 +591,10 @@ pub struct BetaReaderView {
     /// This link's reader may download the book (`GET /api/beta/{token}/download`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub downloads: bool,
+    /// How the text of each preset looks that the text this reader may open uses
+    /// ([`text_preset`]). Never a preset's name, nor one that is not used.
+    #[serde(default, skip_serializing_if = "text_preset::Looks::is_empty")]
+    pub presets: text_preset::Looks,
 }
 
 /// One page of a manuscript as a reader turns through it: an entry of the contents.
@@ -571,6 +621,23 @@ pub struct ReaderPageContent {
     #[serde(default)]
     pub kind: tree::PageKind,
     pub sections: Vec<ReaderPageSection>,
+    /// Where the passages of this reader's comments are on it, by comment. One that is not
+    /// here is searched for.
+    #[serde(default, skip_serializing_if = "FeedbackPlaces::is_empty")]
+    pub places: FeedbackPlaces,
+}
+
+/// See [`ReaderPageContent::places`].
+pub type FeedbackPlaces = std::collections::BTreeMap<String, feedback_place::FeedbackPlace>;
+
+/// One section read by itself (`GET /api/beta/{token}/chapters/{id}`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReaderChapter {
+    #[serde(flatten)]
+    pub chapter: Chapter,
+    /// As [`ReaderPageContent::places`].
+    #[serde(default, skip_serializing_if = "FeedbackPlaces::is_empty")]
+    pub places: FeedbackPlaces,
 }
 
 /// One section's text on a page. Feedback, marks and reading positions name its `id`.
@@ -714,7 +781,9 @@ pub mod note_time;
 /// Phase P1 tree core (projects: manuscripts as trees + project-wide notes). A library
 /// only: nothing calls it yet.
 pub mod tree;
+pub mod feedback_place;
 pub mod link_defaults;
+pub mod link_limit;
 pub mod word_goal;
 
 pub use calendar::{Calendar, CalendarUnit, ShownBelow};
@@ -1050,6 +1119,7 @@ mod feedback_source_tests {
             created_at: "2026-01-01 00:00:00".into(),
             replies: vec![],
             source: FEEDBACK_SOURCE_AGENT.into(),
+            anchor: None,
         };
         let back: BetaFeedback =
             serde_json::from_str(&serde_json::to_string(&fb).unwrap()).unwrap();

@@ -118,6 +118,27 @@ export async function legacyParagraph(page: Page, bookId: string, chapterId: str
 }
 
 /**
+ * Unsent text at the end of a chapter's first paragraph, as a PlotWeb newer than this one
+ * would store it: under a mark this build does not know, so it cannot open the document.
+ */
+export async function newerParagraph(page: Page, bookId: string, chapterId: string, text: string) {
+  await edit(page, bookId, `chapter:${chapterId}`, ["newer", text]);
+}
+
+/**
+ * Unsent text at the end of a chapter's first paragraph in a text preset ("" for none). Not
+ * legacy work: nothing in the UI makes one yet.
+ */
+export async function presetText(page: Page, bookId: string, chapterId: string, text: string, preset: string) {
+  await edit(page, bookId, `chapter:${chapterId}`, ["marked", text, preset]);
+}
+
+/** One of the project's text presets, made or changed ("" for no font or no size), left unsent. */
+export async function setPreset(page: Page, bookId: string, id: string, font: string, size: string) {
+  await edit(page, bookId, `project:${bookId}`, ["preset", id, font, size]);
+}
+
+/**
  * A second manuscript in the book's project, holding one scene whose POV is the note
  * `povNoteId` (P8c). Nothing in the UI makes a second manuscript yet (P9 will), so this
  * makes it with the project operations the client runs and leaves it unsent, for the

@@ -16,7 +16,6 @@ import {
   typeInEditor,
   unsentLabels,
 } from "./helpers";
-import { chrome } from "./binder-helpers";
 import { FLIPS, GIT } from "./switches";
 
 /**
@@ -127,7 +126,6 @@ test("a chapter opened from this device's copy is edited as ever, and the server
   await expect.poll(() => textOf(page, p.book, `chapters/${p.harbour}`), { timeout: 30_000 }).toContain("Gulls");
   const text = await textOf(page, p.book, `chapters/${p.harbour}`);
   expect(text.split("Salt on the wind.").length, text).toBe(2);
-  await chrome(page);
   await openChapter(page, "Inland");
   await expect(page.locator(CHAPTER)).toContainText("The road climbs.");
 });
@@ -150,17 +148,20 @@ test("a device without the text opens the project, says so, and never writes ove
   await expect(other.locator(CHAPTER)).toBeHidden();
   await expect(other.locator(".editor-word-count")).not.toContainText("0 words");
   await expect(other.locator(".sc-chip.words:visible")).toContainText("\u2014");
+  // Nothing to format, so nothing to format it with.
+  await expect(other.locator(".toolbar:visible")).toHaveCount(0);
   // Whatever is pressed now goes nowhere.
   await missing.click();
   await other.keyboard.type("typed into nothing");
   await noteRow(other, "Tides").locator(".brow").click();
   await expect(missing).toContainText("can\u2019t be read");
   await expect(other.locator(NOTE)).toBeHidden();
+  await expect(other.locator(".toolbar:visible")).toHaveCount(0);
   // The healthy ones go on working.
   await openChapter(other, "Inland");
+  await expect(other.locator(".toolbar:visible")).toHaveCount(1);
   await typeInEditor(other, " Higher");
   await expect.poll(() => textOf(other, p.book, `chapters/${p.inland}`), { timeout: 30_000 }).toContain("Higher");
-  await chrome(other);
   await chapterRow(other, "Harbour").locator(".brow").click();
   await expect(missing).toBeVisible();
   await other.waitForTimeout(3000);
@@ -173,6 +174,47 @@ test("a device without the text opens the project, says so, and never writes ove
   await binderReady(page);
   await expect(other.locator(CHAPTER)).toContainText("Salt on the wind.", { timeout: 90_000 });
   await expect(missing).toHaveCount(0);
+  await expect(other.locator(".toolbar:visible")).toHaveCount(1);
   await expect(other.locator(CHAPTER)).not.toContainText("typed into nothing");
   await other.context().close();
+});
+
+test("a version restored over a damaged text loses nothing a device still holds", async ({ page }) => {
+  test.setTimeout(300_000);
+  const p = await project(page);
+  const versions = async () => (await (await page.request.get(`/api/books/${p.book}/history`)).json()) as { oid: string; message: string }[];
+  await expect.poll(async () => (await versions()).length, { timeout: 120_000, intervals: [3_000] }).toBeGreaterThan(0);
+  const version = (await versions())[0].oid;
+
+  // Written since, held by this device and by the server; then the server's copy breaks.
+  await page.goto(`/project/${p.book}`);
+  await binderReady(page);
+  await openChapter(page, "Harbour");
+  await expect(page.locator(CHAPTER)).toContainText("Salt on the wind.");
+  await typeInEditor(page, " Newer words.");
+  await expect.poll(() => textOf(page, p.book, `chapters/${p.harbour}`), { timeout: 30_000 }).toContain("Newer words.");
+  await expect.poll(() => unsentLabels(page), { timeout: 20_000 }).toEqual([]);
+  await page.goto("about:blank");
+  damage(`chapter:${p.harbour}`);
+
+  const r = await page.request.post(`/api/books/${p.book}/history/${version}/restore`, { data: {} });
+  expect(r.status(), await r.text()).toBe(200);
+  expect(bytesOf(`chapter:${p.harbour}`)).toEqual({ live: false, kept: true });
+  const restored = await textOf(page, p.book, `chapters/${p.harbour}`);
+  expect(restored).toContain("Salt on the wind.");
+  expect(restored).not.toContain("Newer words.");
+  expect((await versions()).some((v) => v.message.includes("\u201cHarbour\u201d could not be read"))).toBe(true);
+
+  // The device meets the ordinary refusal: the version is shown, and its own copy kept.
+  const refused = page.waitForResponse((x) => x.url().includes(`/sync/chapter:${p.harbour}`) && x.status() === 409, { timeout: 60_000 });
+  await page.goto(`/project/${p.book}`);
+  await binderReady(page);
+  await openChapter(page, "Harbour");
+  await refused;
+  await expect(page.getByText("never reached the server")).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator(CHAPTER)).not.toContainText("Newer words.");
+  await page.getByRole("button", { name: /View .*Harbour/ }).click();
+  await expect(page.getByText(/Newer words\./).last()).toBeVisible();
+  const after = await textOf(page, p.book, `chapters/${p.harbour}`);
+  expect(after.split("Salt on the wind").length, after).toBe(2);
 });

@@ -345,8 +345,12 @@ impl DocStore {
     /// read; otherwise read the new one.
     pub(crate) async fn load_whole(&self) -> StorageResult<Stored> {
         for _ in 0..4 {
-            let Some(generation) = self.read_manifest().await? else {
+            let Some(manifest) = self.backend.get(&self.manifest_key()).await? else {
                 return Ok(Stored::Absent);
+            };
+            // One that names nothing is damage, not absence.
+            let Ok(generation) = String::from_utf8(manifest) else {
+                return Ok(Stored::Torn);
             };
             let found = self.load_generation(&generation).await?;
             if self.read_manifest().await?.as_ref() == Some(&generation) {
@@ -354,6 +358,45 @@ impl DocStore {
             }
         }
         Ok(Stored::Torn)
+    }
+
+    /// Whatever is left of a document that does not read whole ([`Stored::Torn`]), nothing
+    /// judged: the live generation's snapshot, else the newest there is (empty if none), then
+    /// every other snapshot and delta of any generation, oldest first. `None`: not a byte.
+    async fn load_remains(&self) -> StorageResult<Option<PersistedDoc>> {
+        let live = self.read_manifest().await?;
+        let mut keys = self.generation_keys().await?;
+        keys.sort();
+        let newest = |live: Option<&str>| {
+            let of = |generation: u64| live.is_none_or(|live| live == format!("g{generation}"));
+            keys.iter().rfind(|(generation, key)| of(*generation) && key.ends_with("/snapshot")).map(|(_, key)| key.clone())
+        };
+        let base = live.as_deref().and_then(|live| newest(Some(live))).or_else(|| newest(None));
+        let mut found = PersistedDoc { snapshot: Vec::new(), deltas: Vec::new() };
+        let mut any = false;
+        for (_, key) in &keys {
+            let Some(bytes) = self.backend.get(key).await? else { continue };
+            any = true;
+            if Some(key) == base.as_ref() {
+                found.snapshot = bytes;
+            } else {
+                found.deltas.push(bytes);
+            }
+        }
+        Ok(any.then_some(found))
+    }
+
+    /// Every key of every generation stored, with the generation's number.
+    async fn generation_keys(&self) -> StorageResult<Vec<(u64, String)>> {
+        let doc_prefix = self.doc_prefix();
+        let keys = self.backend.list(&doc_prefix).await?;
+        Ok(keys
+            .into_iter()
+            .filter_map(|key| {
+                let (generation, _) = key.strip_prefix(&doc_prefix)?.split_once('/')?;
+                Some((generation_number(generation)?, key))
+            })
+            .collect())
     }
 
     async fn load_generation(&self, generation: &str) -> StorageResult<Option<PersistedDoc>> {
@@ -379,8 +422,18 @@ impl DocStore {
     /// [`append_delta`]: DocStore::append_delta
     pub async fn publish_snapshot(&self, snapshot: &[u8]) -> StorageResult<String> {
         let _storing = Storing::begin(&self.doc_id);
-        let prev = self.read_manifest().await?;
-        let generation = next_gen(prev.as_deref());
+        let generation = match self.backend.get(&self.manifest_key()).await? {
+            None => next_gen(None),
+            Some(manifest) => match std::str::from_utf8(&manifest).ok().filter(|g| generation_number(g).is_some()) {
+                Some(prev) => next_gen(Some(prev)),
+                // It names no generation: past every one there is, or the new snapshot would
+                // have an old one's deltas.
+                None => {
+                    let newest = self.generation_keys().await?.into_iter().map(|(generation, _)| generation).max();
+                    next_gen(newest.map(|n| format!("g{n}")).as_deref())
+                }
+            },
+        };
         // Stage the snapshot under the fresh generation (nothing references it yet).
         self.backend.put(&self.snap_key(&generation), snapshot).await?;
         // Atomic commit point: this single put publishes the whole generation.
@@ -445,6 +498,10 @@ impl DocStore {
                     kept += 1;
                 }
             }
+            // It fails before anything is replaced ([`keep_unopened`]).
+            if publish.keep_stored && keep_unopened(self, &[]).await? {
+                kept += 1;
+            }
             let generation = match publish.bytes {
                 Some(bytes) => Some(self.publish_snapshot(&bytes).await?),
                 None => None,
@@ -471,6 +528,10 @@ impl DocStore {
     /// the server's copy after a §D8 conflict, see [`Self::replace_unlocked`]): two body
     /// documents of different lines merge by concatenation, so nothing is merged or written
     /// and the caller adopts the stored one.
+    ///
+    /// A stored piece that does not read (it is not in this tab's copy then, and the new
+    /// generation sweeps it) is kept first, with all it was stored with ([`keep_unopened`]);
+    /// if that fails nothing is written.
     pub(crate) async fn compact_unlocked(
         &self,
         ours: Option<&str>,
@@ -482,15 +543,25 @@ impl DocStore {
         if line_moved(stored_line.as_deref(), ours) {
             return Ok(Compacted::LineMoved);
         }
+        let mut unread = false;
         match self.load_whole().await? {
             Stored::Whole(doc) => {
                 for blob in std::iter::once(&doc.snapshot).chain(doc.deltas.iter()) {
                     receive(blob);
                 }
+                // (A lone snapshot is what an editor opened, or this tab wrote.)
+                unread = !doc.deltas.is_empty() && crate::sync::body_whole(&doc).is_none();
             }
             Stored::Absent => {}
-            Stored::Torn => log::warn!("local-first: {}: the stored copy did not read whole", self.doc_id),
+            Stored::Torn => unread = true,
         }
+        if unread {
+            log::warn!("local-first: {}: the stored copy did not all read", self.doc_id);
+            if keep_unopened(self, &[]).await? {
+                announce_rescues().await;
+            }
+        }
+        // Taken last: what is typed while a copy is kept is in it.
         let Some(snapshot) = snapshot() else {
             return Ok(Compacted::Nothing);
         };
@@ -635,6 +706,8 @@ pub(crate) struct Publish {
     /// Copies to keep as rescued copies first (the caller announces them: see
     /// [`Published::kept`]).
     pub keep: Vec<Vec<u8>>,
+    /// What is stored does not open here: keep it as it is first ([`keep_unopened`]).
+    pub keep_stored: bool,
 }
 
 /// What [`DocStore::publish_with`] did.
@@ -699,6 +772,15 @@ fn next_delta_seq() -> u64 {
         n.set(seq + 1);
         seq
     })
+}
+
+/// The number of generation `g7`; `None` for anything else.
+fn generation_number(generation: &str) -> Option<u64> {
+    let digits = generation.strip_prefix('g')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Next generation id after `prev` (`"g3"` → `"g4"`), or `"g0"` when there is none.
@@ -1055,7 +1137,13 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
                 // What is typed from here on would be in neither the copy nor the document
                 // that takes its place.
                 shut_for_typing(claim, &handle);
-                let kept = preserve_local_bytes_in(&store.backend, doc_id, &ours).await;
+                let kept = async {
+                    Ok::<_, rinch_storage::StorageError>(
+                        rescue_holds(&store.backend, doc_id, &ours).await?
+                            || preserve_local_bytes_in(&store.backend, doc_id, &ours).await?,
+                    )
+                }
+                .await;
                 open_for_typing(claim, &handle, &book_id);
                 kept?;
             }
@@ -1079,12 +1167,18 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
             .start_collaboration_guest(&stored.snapshot, move |delta| out.record(delta))
             .is_err()
         {
-            log::warn!("local-first: {doc_id}: the stored document is outside the collab scope");
+            // This tab goes on showing its own copy (kept, if it holds anything the stored one
+            // lacks), and nothing typed into it would be stored any more.
+            log::warn!("local-first: {doc_id}: the stored document does not open here");
+            handle.set_read_only(true);
+            set_seed_stall(claim.surface, Some(NotAttached::NotEditable));
+            announce_rescues().await;
             return Ok(None);
         }
         for delta in &stored.deltas {
             handle.collab_receive(delta);
         }
+        check_editable(claim, &handle, &book_id);
         let generation = store.read_manifest().await?.unwrap_or_default();
         sink.settle(generation, stored_line).await;
         Ok::<_, rinch_storage::StorageError>(Some(sink))
@@ -1438,7 +1532,8 @@ fn open_for_typing(claim: Claim, handle: &EditorHandle, book_id: &str) {
     if !claim.stands() || fetching {
         return;
     }
-    handle.set_read_only(!may_edit(book_id));
+    let shut = seed_stall(claim.surface) == Some(NotAttached::NotEditable);
+    handle.set_read_only(shut || !may_edit(book_id));
     wait_over(claim.surface);
 }
 
@@ -1497,6 +1592,8 @@ thread_local! {
     static NOT_OPENED: Signal<Vec<SurfaceId>> = rinch_core::reactive::unowned(|| Signal::new(Vec::new()));
     /// The surfaces with no text to show ([`NotAttached::Unreadable`]). App lifetime.
     static UNREADABLE: Signal<Vec<SurfaceId>> = rinch_core::reactive::unowned(|| Signal::new(Vec::new()));
+    /// The surfaces that take no typing ([`NotAttached::NotEditable`]). App lifetime.
+    static NOT_EDITABLE: Signal<Vec<SurfaceId>> = rinch_core::reactive::unowned(|| Signal::new(Vec::new()));
 }
 
 /// Record why `surface`'s body reaches no document, or (`None`) that nothing is known
@@ -1504,12 +1601,14 @@ thread_local! {
 fn set_seed_stall(surface: SurfaceId, why: Option<NotAttached>) {
     let failed = matches!(why, Some(NotAttached::NotOpened(_)));
     let unreadable = matches!(why, Some(NotAttached::Unreadable));
+    let not_editable = matches!(why, Some(NotAttached::NotEditable));
     SEED_STALL.with(|s| match why {
         Some(why) => s.borrow_mut().insert(surface, why),
         None => s.borrow_mut().remove(&surface),
     });
     list_surface(NOT_OPENED.with(|s| *s), surface, failed);
     list_surface(UNREADABLE.with(|s| *s), surface, unreadable);
+    list_surface(NOT_EDITABLE.with(|s| *s), surface, not_editable);
 }
 
 fn list_surface(list: Signal<Vec<SurfaceId>>, surface: SurfaceId, on: bool) {
@@ -1541,6 +1640,42 @@ pub(crate) fn no_text(surface: SurfaceId) -> bool {
     UNREADABLE.with(|s| *s).with(|n| n.contains(&surface))
 }
 
+/// Whether what `surface` shows can be read but not written
+/// ([`NotAttached::NotEditable`]). Reactive.
+pub(crate) fn cannot_edit(surface: SurfaceId) -> bool {
+    NOT_EDITABLE.with(|s| *s).with(|n| n.contains(&surface))
+}
+
+/// `claim`'s editor has just taken in a change from elsewhere (the server, another tab). If
+/// it cannot show its document with it (a build newer than this one wrote it), rinch's
+/// session is *poisoned*: the change is in the document, the editor shows the text without
+/// it, and nothing typed from here on goes into any document. So nothing is: the editor is
+/// shut, and says why. What was typed before is in the document, and stored. A later change
+/// can cure it, and the editor opens again.
+fn check_editable(claim: Claim, handle: &EditorHandle, book_id: &str) {
+    if !claim.stands() {
+        return;
+    }
+    let poisoned = handle.is_collaboration_poisoned();
+    let shut = seed_stall(claim.surface) == Some(NotAttached::NotEditable);
+    if poisoned && !shut {
+        log::warn!("local-first: a change to this text does not read here; the editor takes no typing");
+        handle.set_read_only(true);
+        set_seed_stall(claim.surface, Some(NotAttached::NotEditable));
+    } else if shut && !poisoned {
+        set_seed_stall(claim.surface, None);
+        open_for_typing(claim, handle, book_id);
+    }
+}
+
+/// [`check_editable`] for the open body `doc_id`, whose editor the sync engine gave a change.
+pub(crate) fn change_received(doc_id: &str) {
+    let open = with_body_session(doc_id, |s| (s.claim, s.handle.clone(), s.book_id.clone()));
+    if let Some((claim, handle, book_id)) = open {
+        check_editable(claim, &handle, &book_id);
+    }
+}
+
 /// Why what is typed into a surface goes nowhere but its editor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotAttached {
@@ -1549,9 +1684,13 @@ pub enum NotAttached {
     /// The document stored on this device could not be opened (its storage failed): the
     /// text is fine, and opening it again may do (P10c: it used to be called unsupported).
     NotOpened(String),
-    /// The server's copy cannot be read and this device has none (`crate::unreadable`): the
-    /// editor is empty, takes no typing, and is not what the page shows.
+    /// The server's copy cannot be read, or the server not reached, and this device has none
+    /// (`crate::unreadable::missing`): the editor is empty, takes no typing, and is not what
+    /// the page shows.
     Unreadable,
+    /// The document holds a change this build cannot show ([`check_editable`]): the text up
+    /// to it is shown, and the editor takes no typing.
+    NotEditable,
 }
 
 /// Why this surface's body reaches no CRDT at all — the seed-time collaboration
@@ -1651,11 +1790,28 @@ async fn body_docs_swept(backend: &Rc<dyn Store>) -> StorageResult<()> {
         }
     };
 
-    if backend.get(BODY_STORE_VERSION_KEY).await?.as_deref() != Some(BODY_STORE_VERSION) {
-        for prefix in ["chapter:", "note:"] {
-            for key in backend.list(prefix).await? {
-                backend.delete(&key).await?;
-            }
+    let version = backend.get(BODY_STORE_VERSION_KEY).await?;
+    let number = |v: &[u8]| std::str::from_utf8(v).ok()?.parse::<u32>().ok();
+    let newer = version.as_deref().and_then(number) > number(BODY_STORE_VERSION);
+    if newer {
+        // A newer build's store: nothing in it is from before what the sweep is about. A
+        // body that does not open here is kept when it is opened ([`keep_unopened`]).
+        log::warn!("local-first: a newer PlotWeb has written this store; its bodies are left alone");
+    } else if version.as_deref() != Some(BODY_STORE_VERSION) {
+        let mut keys = backend.list("chapter:").await?;
+        keys.extend(backend.list("note:").await?);
+        // Text the server may not have is kept first; if it cannot be, nothing is deleted.
+        let docs: std::collections::BTreeSet<&str> =
+            keys.iter().filter_map(|key| key.split_once('/')).map(|(doc_id, _)| doc_id).collect();
+        let mut kept = false;
+        for doc_id in docs {
+            kept |= keep_unopened(&DocStore::with_backend(backend.clone(), doc_id), &[]).await?;
+        }
+        if kept {
+            announce_rescues().await;
+        }
+        for key in keys {
+            backend.delete(&key).await?;
         }
         // Written last: an interrupted sweep simply runs again next time.
         backend
@@ -1666,6 +1822,13 @@ async fn body_docs_swept(backend: &Rc<dyn Store>) -> StorageResult<()> {
 
     sweep.ends = Recovery::Done;
     Ok(())
+}
+
+/// Before a body is fetched that nobody has opened: run the one-time sweep first. On a device
+/// that has never opened a body it would otherwise run at the first one opened, and delete
+/// all that was fetched until then.
+pub(crate) async fn ready_for_bodies() -> StorageResult<()> {
+    body_docs_swept(&backend().await?).await
 }
 
 // ── Public entry point wired from book.rs ────────────────────────────────────
@@ -1726,7 +1889,7 @@ pub fn attach_chapter(
 
 /// Attach `handle` on `surface` to chapter body `doc_id` of `book_id` (the document its
 /// node names, already resolved), seeding from `seed_content` if nothing is stored (never
-/// with `None`: the server has the text and cannot read it, `crate::unreadable`).
+/// with `None`: the server cannot read the text, or could not be asked for it).
 ///
 /// Also how the P10a harness attaches its panes (`pages::book::perf_panes`): one surface
 /// each, through exactly this path.
@@ -2409,10 +2572,87 @@ async fn rescue_locked<T>(doc_id: &str, step: impl Future<Output = T>) -> T {
 
 async fn preserve_local_copy_unlocked(backend: &Rc<dyn Store>, doc_id: &str) -> StorageResult<bool> {
     let store = DocStore::with_backend(backend.clone(), doc_id);
-    let Some(doc) = store.load().await? else {
+    match store.load_whole().await? {
+        Stored::Whole(doc) => keep_stored_copy(backend, doc_id, &doc).await,
+        Stored::Absent => Ok(false),
+        Stored::Torn => match store.load_remains().await? {
+            Some(doc) => write_rescue(backend, doc_id, &doc, &beside(&store).await?).await,
+            None => Ok(false),
+        },
+    }
+}
+
+/// Keep what is stored of `store`'s document as it is, byte for byte, because it does not
+/// open here (a build newer than this one wrote it, or it is damaged) and is about to be
+/// written over: a rescued copy, which a build that can read it shows. Beside the snapshot
+/// and the deltas it holds what the document was stored with ([`beside`]), and the banner
+/// says it cannot be shown ([`rescue_does_not_open`]). `refused`: edits to it that the store
+/// has not taken.
+///
+/// `Ok(false)`: nothing to keep. Nothing in it is unsent and it shares the server's history,
+/// so the server has it all; or not a byte of it is there. A copy kept before is not kept
+/// twice. An error means it is not kept, and **the caller must leave what is stored alone**.
+///
+/// The caller holds the document's lock, and announces what was kept.
+pub(crate) async fn keep_unopened(store: &DocStore, refused: &[Vec<u8>]) -> StorageResult<bool> {
+    let (backend, doc_id) = (&store.backend, store.doc_id());
+    if refused.is_empty() && server_has_all(store).await? {
+        log::warn!("local-first: {doc_id}: the stored copy does not open here; the server has all of it");
         return Ok(false);
+    }
+    let found = match store.load_whole().await? {
+        Stored::Whole(doc) => Some(doc),
+        Stored::Absent => None,
+        Stored::Torn => store.load_remains().await?,
     };
-    keep_stored_copy(backend, doc_id, &doc).await
+    let Some(mut doc) = found else { return Ok(false) };
+    doc.deltas.extend(refused.iter().cloned());
+    let with = beside(store).await?;
+    rescue_locked(doc_id, write_rescue(backend, doc_id, &doc, &with)).await
+}
+
+/// Whether the server holds all of what is stored for `store`'s document, as far as can be
+/// told without reading it: it shares the server's history, and nothing in it is marked
+/// unsent. (A project is never made on a device, so it always shares it.)
+async fn server_has_all(store: &DocStore) -> StorageResult<bool> {
+    let (backend, doc_id) = (&store.backend, store.doc_id());
+    let shares =
+        doc_id.starts_with("project:") || backend.get(&origin_key(doc_id)).await?.as_deref() == Some(b"synced");
+    let unsent = crate::sync::label_has_unsent(doc_id)
+        || name_is_pending(doc_id)
+        || backend.get(&unsent_key(doc_id)).await?.is_some();
+    Ok(shares && !unsent)
+}
+
+/// What a rescue of a document that does not open here records beside its bytes, each under
+/// its own name: which generation and line it was, what it was seeded with, whose history it
+/// shares and the book its unsent edits are for. Read by nothing yet: for a build that can
+/// open it, or a person.
+async fn beside(store: &DocStore) -> StorageResult<Vec<(&'static str, Vec<u8>)>> {
+    let doc_id = store.doc_id();
+    let mut found = vec![(UNOPENED, b"1".to_vec())];
+    for (name, key) in [
+        ("generation", store.manifest_key()),
+        ("line", store.line_key()),
+        ("seed", seed_key(doc_id)),
+        ("origin", origin_key(doc_id)),
+        ("lineage", lineage_key(doc_id)),
+        ("epoch", epoch_key(doc_id)),
+        ("unsent", unsent_key(doc_id)),
+    ] {
+        if let Some(bytes) = store.backend.get(&key).await? {
+            found.push((name, bytes));
+        }
+    }
+    Ok(found)
+}
+
+/// Beside a rescue whose document did not open in the build that kept it.
+const UNOPENED: &str = "unopened";
+
+/// [`keep_unopened`] for edits whose document is not here at all (`doc` holds what there is).
+pub(crate) async fn keep_homeless(backend: &Rc<dyn Store>, doc_id: &str, doc: &PersistedDoc) -> StorageResult<bool> {
+    rescue_locked(doc_id, write_rescue(backend, doc_id, doc, &[(UNOPENED, b"1".to_vec())])).await
 }
 
 /// What [`keep_beside`] did with this device's copies of a body.
@@ -2448,8 +2688,17 @@ pub(crate) async fn keep_beside(
     let canonical = PersistedDoc { snapshot: canonical.to_vec(), deltas: Vec::new() };
     let mut kept = false;
     let mut nothing_new = false;
+    let mut torn = false;
     let stored = rescue_locked(doc_id, async {
-        let stored = DocStore::with_backend(backend.clone(), doc_id).load().await?;
+        let store = DocStore::with_backend(backend.clone(), doc_id);
+        let stored = match store.load_whole().await? {
+            Stored::Whole(doc) => Some(doc),
+            Stored::Absent => None,
+            Stored::Torn => {
+                torn = true;
+                None
+            }
+        };
         if let Some(doc) = &stored {
             let unsent = unsent || crate::sync::label_has_unsent(doc_id);
             // A copy the one installed holds whole (another tab's, which it was built on)
@@ -2463,6 +2712,9 @@ pub(crate) async fn keep_beside(
         Ok::<_, rinch_storage::StorageError>(stored)
     })
     .await?;
+    if torn {
+        kept |= keep_unopened(&DocStore::with_backend(backend.clone(), doc_id), &[]).await?;
+    }
     // From here to the return, nothing is awaited unless the editor's copy is kept. The
     // unsent mark is read with the snapshot: an edit in it was counted by then.
     let live = live();
@@ -2475,7 +2727,8 @@ pub(crate) async fn keep_beside(
             if body_adds_nothing(&live, &canonical, unsent) {
                 nothing_new = true;
             } else {
-                kept |= preserve_local_bytes_in(backend, doc_id, &live.snapshot).await?;
+                kept |= rescue_holds(backend, doc_id, &live.snapshot).await?
+                    || preserve_local_bytes_in(backend, doc_id, &live.snapshot).await?;
             }
         }
     }
@@ -2505,19 +2758,47 @@ async fn body_unsent(doc_id: &str) -> bool {
 
 /// Write `doc`, the stored generation of `doc_id`, into the next rescue slot.
 async fn keep_stored_copy(backend: &Rc<dyn Store>, doc_id: &str, doc: &PersistedDoc) -> StorageResult<bool> {
+    write_rescue(backend, doc_id, doc, &[]).await
+}
+
+/// Write `doc`, and `beside` it whatever else is to be kept (name, bytes), into the next
+/// rescue slot; not again if this account has a copy of exactly that (a replacement tried
+/// again after it failed). All or nothing: what a failed write left is taken away, so trying
+/// again on a full store does not fill it further. Under the rescue lock.
+async fn write_rescue(
+    backend: &Rc<dyn Store>,
+    doc_id: &str,
+    doc: &PersistedDoc,
+    beside: &[(&str, Vec<u8>)],
+) -> StorageResult<bool> {
+    if rescue_is(backend, doc_id, doc).await? {
+        log::info!("local-first: {doc_id}: this copy is kept already");
+        return Ok(true);
+    }
     let slot = next_rescue_slot(backend, doc_id).await?;
     let base = format!("{}{slot}", rescue_prefix(doc_id));
-    for (seq, delta) in doc.deltas.iter().enumerate() {
-        backend
-            .put(&format!("{base}/delta/{seq:010}"), delta)
-            .await?;
+    let written = async {
+        for (seq, delta) in doc.deltas.iter().enumerate() {
+            backend
+                .put(&format!("{base}/delta/{seq:010}"), delta)
+                .await?;
+        }
+        for (name, bytes) in beside {
+            backend.put(&format!("{base}/{name}"), bytes).await?;
+        }
+        tag_rescue(backend, doc_id, &base).await?;
+        // Written last: the snapshot's presence is what marks the rescue complete.
+        backend.put(&format!("{base}/snapshot"), &doc.snapshot).await
+    };
+    if let Err(e) = written.await {
+        for key in backend.list(&format!("{base}/")).await.unwrap_or_default() {
+            let _ = backend.delete(&key).await;
+        }
+        return Err(e);
     }
-    tag_rescue(backend, doc_id, &base).await?;
-    // Written last: the snapshot's presence is what marks the rescue complete.
-    backend.put(&format!("{base}/snapshot"), &doc.snapshot).await?;
     log::warn!(
         "local-first: {doc_id}: kept a copy of this device's document as {slot} \
-         ({} delta(s)) before replacing it with the server's",
+         ({} delta(s)) before replacing it",
         doc.deltas.len()
     );
     Ok(true)
@@ -2647,16 +2928,21 @@ pub(crate) async fn preserve_local_bytes_in(
 
 /// Whether a rescued copy of `doc_id` kept for this account is exactly `bytes`.
 async fn rescue_holds(backend: &Rc<dyn Store>, doc_id: &str, bytes: &[u8]) -> StorageResult<bool> {
+    rescue_is(backend, doc_id, &PersistedDoc { snapshot: bytes.to_vec(), deltas: Vec::new() }).await
+}
+
+/// Whether a rescued copy of `doc_id` kept for this account is exactly `doc`.
+async fn rescue_is(backend: &Rc<dyn Store>, doc_id: &str, doc: &PersistedDoc) -> StorageResult<bool> {
     let account = crate::account::current();
-    for (doc, slot) in rescued_copies_in(backend).await? {
-        if doc != doc_id {
+    for (of, slot) in rescued_copies_in(backend).await? {
+        if of != doc_id {
             continue;
         }
         let whose = backend.get(&rescue_account_key(&format!("{}{slot}", rescue_prefix(doc_id)))).await?;
         if whose.as_deref() == account.as_deref().map(str::as_bytes)
             && let Some(copy) = read_rescued_copy_in(backend, doc_id, &slot).await?
-            && copy.deltas.is_empty()
-            && copy.snapshot == bytes
+            && copy.deltas == doc.deltas
+            && copy.snapshot == doc.snapshot
         {
             return Ok(true);
         }
@@ -2691,6 +2977,23 @@ async fn tag_rescue(backend: &Rc<dyn Store>, doc_id: &str, base: &str) -> Storag
 thread_local! {
     /// The titles the listed rescues recorded, by `(doc_id, slot)` ([`rescue_title`]).
     static RESCUE_TITLES: RefCell<HashMap<(String, String), String>> = RefCell::new(HashMap::new());
+    /// The listed rescues that do not open in this build either ([`rescue_does_not_open`]).
+    static RESCUES_UNOPENED: RefCell<std::collections::HashSet<(String, String)>> = RefCell::default();
+}
+
+/// Whether this rescued copy was kept because its document did not open here
+/// ([`keep_unopened`]), and still does not, or not to its end: the banner and the viewer say
+/// that, not that it is work to copy out (it is listed: [`announce_rescues`]).
+pub(crate) fn rescue_does_not_open(doc_id: &str, slot: &str) -> bool {
+    RESCUES_UNOPENED.with(|r| r.borrow().contains(&(doc_id.to_string(), slot.to_string())))
+}
+
+/// Whether rescued `doc` of `doc_id` reads here to its last byte.
+fn rescue_reads(doc_id: &str, doc: &PersistedDoc) -> bool {
+    if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
+        return crate::stored_merge::load_stored(doc).is_some() && structure_listing(doc).is_some();
+    }
+    read_body_strictly(doc).is_some()
 }
 
 /// The title the chapter or note had when this rescued copy of its body was kept, if it
@@ -2730,6 +3033,12 @@ pub(crate) async fn rescued_copies_of_in(
             let title = String::from_utf8_lossy(&title).into_owned();
             RESCUE_TITLES.with(|t| t.borrow_mut().insert((doc_id.clone(), slot.clone()), title));
         }
+        let unopened = backend.get(&format!("{base}/{UNOPENED}")).await?.is_some()
+            && !read_rescued_copy_in(backend, &doc_id, &slot).await?.is_some_and(|doc| rescue_reads(&doc_id, &doc));
+        RESCUES_UNOPENED.with(|r| {
+            let entry = (doc_id.clone(), slot.clone());
+            if unopened { r.borrow_mut().insert(entry) } else { r.borrow_mut().remove(&entry) }
+        });
         shown.push((doc_id, slot));
     }
     Ok(shown)
@@ -2785,7 +3094,9 @@ pub async fn materialize_rescued_copy(doc_id: &str, slot: &str) -> StorageResult
     if doc_id.starts_with("user:") {
         return Ok(crate::local_user::rescued_list_lines(&doc).and_then(paragraphs));
     }
-    Ok(project_rescue(&doc))
+    // Whole if it all reads (an edit kept without its document may hold everything itself).
+    let whole = read_body_strictly(&doc).map(|json| json.to_string());
+    Ok(whole.or_else(|| replay_rescue(&doc).map(|(json, _)| json)))
 }
 
 /// A rescued **structure** copy (`project:` or `book:`), as the same `DocNode` JSON a
@@ -2836,27 +3147,39 @@ fn paragraphs(lines: Vec<String>) -> Option<String> {
 /// Replay a rescued generation — base snapshot, then each delta in order — and
 /// serialize the result. Pure, so the tests drive it directly.
 pub(crate) fn project_rescue(doc: &PersistedDoc) -> Option<String> {
+    replay_rescue(doc).filter(|(_, shows)| *shows).map(|(json, _)| json)
+}
+
+/// [`project_rescue`], or, where a delta leaves a document this build cannot show, the text
+/// up to it (and `false`).
+fn replay_rescue(doc: &PersistedDoc) -> Option<(String, bool)> {
     use rinch_editor_collab::CollabSession;
     use rinch_editor_core::serialize::DocNode;
-    use rinch_editor_core::{EditorState, Schema};
+    use rinch_editor_core::EditorState;
 
-    let schema = Rc::new(Schema::starter_kit());
+    let schema = Rc::new(plotweb_text::schema());
     let mut session = CollabSession::from_bytes(&doc.snapshot).ok()?;
+    let mut projected = session.projected_doc(&schema).ok()?;
+    let mut shows = true;
     for delta in &doc.deltas {
-        let projected = session.projected_doc(&schema).ok()?;
         let base = EditorState::create(
             schema.clone(),
-            projected,
+            projected.clone(),
             rinch_editor_core::default_plugins(),
         );
         // A delta that will not integrate stops the replay rather than failing it: the
         // text up to that point is still worth handing back.
-        if session.integrate_incremental(&base, delta).is_err() {
+        let integrated = session.integrate_incremental(&base, delta).is_ok();
+        match session.projected_doc(&schema) {
+            Ok(now) => projected = now,
+            Err(_) => shows = false,
+        }
+        if !integrated || !shows {
             break;
         }
     }
-    let node: DocNode = session.projected_doc(&schema).ok()?.to_doc().ok()?;
-    serde_json::to_string(&node).ok()
+    let node: DocNode = projected.to_doc().ok()?;
+    Some((serde_json::to_string(&node).ok()?, shows))
 }
 
 /// Forget a rescued copy, once its author has taken what they need from it.
@@ -2962,11 +3285,28 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
     // its own (unrelated) one into it.
     let sink = OutboundSink::new(store.clone(), &book_id);
     let unsent = body_unsent(doc_id).await;
+    // A document this build cannot show replaces nothing: asked before anything is kept
+    // aside for it, or every try would.
+    let shows = || project_rescue(&PersistedDoc { snapshot: bytes.to_vec(), deltas: Vec::new() }).is_some();
+    let mut unopened_kept = false;
     let outcome = crate::doc_lock::locked(doc_id, async {
         crate::unstored::restore_unlocked(&store).await;
         let seed = read_seed_in(&store.backend, doc_id).await?;
         let stored_line = store.read_line().await?;
-        let stored = store.load().await?;
+        let (stored, opens) = match store.load_whole().await? {
+            Stored::Whole(doc) => {
+                let whole = crate::sync::body_whole(&doc).is_some();
+                (Some(doc), whole)
+            }
+            Stored::Absent => (None, true),
+            Stored::Torn => (None, false),
+        };
+        // Stored pieces that do not read, in the editor's copy or not, are in neither what is
+        // carried nor what is compared below. Not when nothing will be replaced.
+        let related = |ours: Vec<u8>| crate::body_carry::related(&ours, bytes) == Some(true);
+        if !opens && claim.stands() && !handle.collab_snapshot().is_some_and(related) && shows() {
+            unopened_kept = keep_unopened(&store, &[]).await?;
+        }
         // Read now, so that once the editor's copy is taken nothing is awaited before the
         // install and the carried change are stored (unless the copies have to be kept).
         let generation = store.read_manifest().await?.unwrap_or_default();
@@ -2988,6 +3328,10 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
                 }
                 InstallPlan::Install { install, base, adopt, keep, carried } => {
                     let mut kept = false;
+                    if keep && !shows() {
+                        log::warn!("local-first: {doc_id}: server document is outside the collab scope");
+                        return Ok(Outcome::Refused { kept: false });
+                    }
                     if keep {
                         // The stored copy and the editor's, each only if it holds something
                         // the copy installed lacks: a body this device only opened (seeded
@@ -3066,9 +3410,14 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
             crate::unstored::taken_in(s.sink.no);
         });
         drop_seed_in(&store.backend, doc_id).await;
+        check_editable(claim, &handle, &book_id);
         Ok(Outcome::Installed { kept, carried })
     })
-    .await?;
+    .await;
+    if unopened_kept {
+        announce_rescues().await;
+    }
+    let outcome = outcome?;
     let (kept, carried) = match outcome {
         Outcome::Related => {
             log::info!("local-first: {doc_id}: this copy already shares the server's history; exchanging again");
@@ -3315,7 +3664,8 @@ pub(crate) enum HeadlessInstall {
     Open,
     /// Ours holds something the server's copy lacks. Nothing was written.
     LocalAhead,
-    /// Ours does not load as a document. Nothing was written.
+    /// Ours does not load as a document, and the server may not have all of it. Nothing was
+    /// written.
     Unreadable,
 }
 
@@ -3342,12 +3692,20 @@ pub(crate) async fn install_headless_body(
     // otherwise be swept unchecked. The server's copy holds all of ours, so it continues
     // the same document (its line is kept).
     let checked = crate::doc_lock::locked(doc_id, async {
-        if let Some(local) = store.load().await? {
-            match crate::sync::local_within_server(&local.snapshot, &local.deltas, bytes) {
-                Some(true) => {}
-                Some(false) => return Ok(HeadlessInstall::LocalAhead),
-                None => return Ok(HeadlessInstall::Unreadable),
+        let opens = match store.load_whole().await? {
+            Stored::Whole(local) => {
+                match crate::sync::local_within_server(&local.snapshot, &local.deltas, bytes) {
+                    Some(false) => return Ok(HeadlessInstall::LocalAhead),
+                    within => within.is_some(),
+                }
             }
+            Stored::Absent => true,
+            Stored::Torn => false,
+        };
+        // Replaced only if the server has all of it. Else it is left for its next opening,
+        // which keeps it, and tells the author who is there to be told.
+        if !opens && !server_has_all(&store).await? {
+            return Ok(HeadlessInstall::Unreadable);
         }
         // Checked again after the awaits: an editor that opened meanwhile owns it now.
         if body_is_open(doc_id) {
@@ -3452,6 +3810,54 @@ pub async fn remember_model(book_id: &str, project: bool) -> StorageResult<()> {
     let backend = backend().await?;
     let key = format!("{MODEL_PREFIX}{book_id}");
     if project { backend.put(&key, b"project").await } else { backend.delete(&key).await }
+}
+
+// The server's record of each project opened here, with the account it was given to: what
+// the page needs beside the project's document to open it with no server to ask
+// (`local_book::open_stored`), and only for that account.
+
+const BOOK_PREFIX: &str = "_book/";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RememberedBook {
+    account: String,
+    book: plotweb_common::Book,
+}
+
+/// Remember `book` as the server just gave it to `account`.
+pub(crate) async fn remember_book(account: &str, book: &plotweb_common::Book) -> StorageResult<()> {
+    let backend = backend().await?;
+    let record = RememberedBook { account: account.to_string(), book: book.clone() };
+    let bytes = serde_json::to_vec(&record).map_err(|e| rinch_storage::StorageError::Backend(e.to_string()))?;
+    backend.put(&format!("{BOOK_PREFIX}{}", book.id), &bytes).await
+}
+
+/// `book_id` as the server last gave it to `account`, if this device was told.
+pub(crate) async fn remembered_book(account: &str, book_id: &str) -> StorageResult<Option<plotweb_common::Book>> {
+    let backend = backend().await?;
+    let Some(bytes) = backend.get(&format!("{BOOK_PREFIX}{book_id}")).await? else { return Ok(None) };
+    let record: Option<RememberedBook> = serde_json::from_slice(&bytes).ok();
+    Ok(record.filter(|r| r.account == account).map(|r| r.book))
+}
+
+/// The server says `book_id` is not the account's (any more), or it was deleted here.
+pub(crate) async fn forget_book(book_id: &str) -> StorageResult<()> {
+    let backend = backend().await?;
+    backend.delete(&format!("{WORDS_PREFIX}{book_id}")).await?;
+    backend.delete(&format!("{BOOK_PREFIX}{book_id}")).await
+}
+
+/// Beside a [`remember_book`] record: the word count of each of its texts, by document.
+const WORDS_PREFIX: &str = "_book_words/";
+
+pub(crate) async fn remember_words(book_id: &str, counts: &HashMap<String, u64>) -> StorageResult<()> {
+    let bytes = serde_json::to_vec(counts).map_err(|e| rinch_storage::StorageError::Backend(e.to_string()))?;
+    backend().await?.put(&format!("{WORDS_PREFIX}{book_id}"), &bytes).await
+}
+
+pub(crate) async fn remembered_words(book_id: &str) -> StorageResult<HashMap<String, u64>> {
+    let bytes = backend().await?.get(&format!("{WORDS_PREFIX}{book_id}")).await?;
+    Ok(bytes.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())
 }
 
 /// Every book this device was last told is project-backed.
@@ -3922,9 +4328,15 @@ pub(crate) async fn republish_body(doc_id: &str) -> StorageResult<()> {
         .compact(
             line.as_deref(),
             |blob| merged |= claim.stands() && handle.collab_receive(blob),
-            || if claim.stands() { handle.collab_snapshot() } else { None },
+            || {
+                // Not a document this editor cannot show: what is stored opens here, up to
+                // the change it lacks, and the snapshot would not.
+                let shows_it = claim.stands() && !handle.is_collaboration_poisoned();
+                if shows_it { handle.collab_snapshot() } else { None }
+            },
         )
         .await?;
+    change_received(doc_id);
     match compacted {
         Compacted::Published { generation, line } => {
             sink.publish(generation, Some(line));
@@ -4009,9 +4421,20 @@ async fn attach_body_locked(
     loop {
         // The line before the copy, as a replacement writes them ([`DocStore::replace_unlocked`]).
         let mut line = store.read_line().await?;
+        let mut absent = false;
         let loaded = match store.load_whole().await? {
             Stored::Whole(doc) => Some(doc),
-            Stored::Absent | Stored::Torn => None,
+            Stored::Absent => {
+                absent = true;
+                None
+            }
+            Stored::Torn => None,
+        };
+        // Its text did not come, and nothing is stored. Made on this device and never
+        // written in, it is empty; any other's text is elsewhere, and is not a blank.
+        let seed_content = match seed_content {
+            None if absent && !server_cannot_read(doc_id) && body_shares_server_history(doc_id).await? => Some(""),
+            seed_content => seed_content,
         };
         if loaded.is_some() && line.is_none() {
             // Stored before lines were: give it one, so what is typed now can be told from
@@ -4031,6 +4454,12 @@ async fn attach_body_locked(
         let Some(persisted) = loaded else {
             // (An edit the store refused has nothing to go into: it stays listed.)
             let Some(seed_content) = seed_content else { return Ok(no_text_to_show(claim, handle)) };
+            if !absent {
+                keep_before_seeding(store, &[]).await?;
+                if !claim.stands() {
+                    return Ok(None);
+                }
+            }
             return seed_and_host_kind(claim, handle, book_id, store, seed_content, kind).await;
         };
         // With what an earlier pane typed into it and the store refused.
@@ -4058,10 +4487,36 @@ async fn attach_body_locked(
             }
             true
         });
-        if !opened {
+        // A delta of its log this build cannot show, though the snapshot opened: the editor
+        // shows the text up to it, and what is typed into this session goes nowhere
+        // ([`check_editable`]). (No typing yet: the editor is still shut.)
+        let stuck = opened && handle.is_collaboration_poisoned();
+        if stuck {
+            handle.stop_collaboration();
+        }
+        if !opened || stuck {
             // Base snapshot unreadable / out of the staged collab scope — the
-            // editor is still untouched, so re-seed from REST and host afresh.
-            let Some(seed_content) = seed_content else { return Ok(no_text_to_show(claim, handle)) };
+            // editor is still untouched, so re-seed from REST and host afresh. What is
+            // stored may be all there is of what was written here: kept first, and if it
+            // cannot be, it is not replaced.
+            let Some(seed_content) = seed_content else {
+                if stuck && claim.stands() {
+                    hold_read_only(claim.surface, handle);
+                    set_seed_stall(claim.surface, Some(NotAttached::NotEditable));
+                    return Ok(None);
+                }
+                return Ok(no_text_to_show(claim, handle));
+            };
+            if let Err(e) = keep_before_seeding(store, &refused).await {
+                if stuck && claim.stands() {
+                    // The server's text, as for any copy that could not be opened.
+                    crate::pages::editor_utils::keeping_caret(handle, || kind.seed_editor(handle, seed_content));
+                }
+                return Err(e);
+            }
+            if !claim.stands() {
+                return Ok(None);
+            }
             return seed_and_host_kind(claim, handle, book_id, store, seed_content, kind).await;
         }
         // Typing has a document to go into from here on, buffered in the sink until that
@@ -4107,9 +4562,27 @@ async fn attach_body_locked(
     }
 }
 
-/// The server cannot read this body and this device holds no copy that opens: there is no
-/// text to show, and a document made here would be a blank passing for it. Nothing is stored,
-/// the editor takes no typing, and the page says why ([`NotAttached::Unreadable`]).
+/// What is stored for `store`'s body does not open here and is about to be replaced with a
+/// new document: keep it ([`keep_unopened`]), with the edits to it the store has `refused`.
+async fn keep_before_seeding(store: &DocStore, refused: &[Rc<Edit>]) -> StorageResult<()> {
+    let deltas: Vec<Vec<u8>> = refused.iter().map(|edit| edit.typed.delta.to_vec()).collect();
+    if keep_unopened(store, &deltas).await? {
+        refused_are_stored(refused);
+        announce_rescues().await;
+    }
+    Ok(())
+}
+
+/// Whether the server said it cannot read body `doc_id` of the open project.
+fn server_cannot_read(doc_id: &str) -> bool {
+    crate::local_book::node_of_body(doc_id)
+        .is_some_and(|node| rinch_core::untracked(|| crate::unreadable::is(&node)))
+}
+
+/// The server cannot read this body, or could not be asked for it, and this device holds no
+/// copy that opens: there is no text to show, and a document made here would be a blank
+/// passing for it. Nothing is stored, the editor takes no typing, and the page says why
+/// ([`NotAttached::Unreadable`]).
 fn no_text_to_show(claim: Claim, handle: &EditorHandle) -> Option<Rc<OutboundSink>> {
     if claim.stands() {
         hold_read_only(claim.surface, handle);
@@ -4173,6 +4646,9 @@ pub fn attach_note(
         }
         BodyOpen::NameOnSave(doc) => {
             expect_name(&doc, &book_id, &note_id);
+            // It has no text anywhere yet, whether or not the server could be asked.
+            let unreadable = rinch_core::untracked(|| crate::unreadable::is(&note_id));
+            let seed_content = seed_content.or_else(|| (!unreadable).then(String::new));
             attach_note_body(surface, handle, book_id, doc, seed_content);
         }
         BodyOpen::NoText => {
@@ -4266,6 +4742,10 @@ async fn seed_and_host_kind(
 // synchronously and the window never opens. These test the decision function itself —
 // the thing every continuation consults — rather than trying to stage a race that
 // cannot occur on this target.
+
+#[cfg(test)]
+#[path = "local_store_unopened_tests.rs"]
+mod unopened;
 
 #[cfg(test)]
 mod surface_tests {
@@ -4463,7 +4943,7 @@ mod tests {
     /// replayed, not just the base snapshot.
     #[test]
     fn a_rescued_copy_projects_back_to_its_text() {
-        let schema = Rc::new(Schema::starter_kit());
+        let schema = Rc::new(plotweb_text::schema());
         let seed = node_from_json(
             &schema,
             r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"the sentence that reached the server"}]}]}"#,
@@ -4753,7 +5233,7 @@ mod tests {
 
     impl Bodies {
         fn new() -> Self {
-            Bodies { schema: Rc::new(Schema::starter_kit()) }
+            Bodies { schema: Rc::new(plotweb_text::schema()) }
         }
         fn doc(&self, blocks: &str) -> rinch_editor_core::Node {
             node_from_json(&self.schema, &format!(r#"{{"type":"doc","content":[{blocks}]}}"#))
@@ -6875,7 +7355,7 @@ mod tests {
     /// durable `DocNode` shape.
     #[test]
     fn chapter_doc_survives_persist_drop_reload() {
-        let schema = Rc::new(Schema::starter_kit());
+        let schema = Rc::new(plotweb_text::schema());
 
         // Seed content (what start_collaboration_host would snapshot).
         let seed_json = r#"{"type":"doc","content":[

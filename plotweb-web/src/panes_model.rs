@@ -57,6 +57,8 @@ pub enum View {
     /// binder, whose page lists what it holds instead.
     Manuscript(Option<String>),
     Timeline,
+    /// Who is joined to whom: one note in the middle, the loose ends, the map.
+    Connections,
     Calendar,
     History(Option<String>),
     Typography(Option<String>),
@@ -1002,6 +1004,7 @@ fn view_json(view: &View) -> Value {
         View::Node(id) => json!({ "node": id }),
         View::Manuscript(m) => json!({ "manuscript": opt(m) }),
         View::Timeline => json!("timeline"),
+        View::Connections => json!("connections"),
         View::Calendar => json!("calendar"),
         View::History(m) => json!({ "history": opt(m) }),
         View::Typography(m) => json!({ "typography": opt(m) }),
@@ -1015,6 +1018,7 @@ fn view_from_json(v: &Value) -> View {
     match v {
         Value::String(s) => match s.as_str() {
             "timeline" => View::Timeline,
+            "connections" => View::Connections,
             "calendar" => View::Calendar,
             _ => View::Empty,
         },
@@ -2148,13 +2152,14 @@ mod tests {
             1 => Some("ms-a".to_string()),
             _ => Some("ms-b".to_string()),
         };
-        match r.below(10) {
+        match r.below(11) {
             0..=3 => View::Node(format!("n{}", r.below(6))),
             4 => View::Manuscript(ms(r)),
             5 => View::Timeline,
             6 => View::Calendar,
             7 => View::History(ms(r)),
             8 => View::Typography(ms(r)),
+            9 => View::Connections,
             _ => View::Empty,
         }
     }

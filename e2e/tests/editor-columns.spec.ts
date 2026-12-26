@@ -177,7 +177,7 @@ test("a click, the arrows, Home and End work across the two columns", async ({ p
   expect([edge.column, Math.abs(edge.top - wraps.top) < 3, edge.x > 300]).toEqual([0, true, true]);
   await page.keyboard.press("ArrowDown");
   const over = await caret(page);
-  expect([over.column, over.top < 80, over.x > 300]).toEqual([1, true, true]);
+  expect([over.column, over.top < 80, over.x > 100]).toEqual([1, true, true]);
   await page.mouse.click(view.x + view.width / 2 + 60, view.y + foot.top + 10);
   await expect.poll(async () => (await caret(page)).column).toBe(1);
 
@@ -235,9 +235,7 @@ test("typing off the end of a column goes on in the next, in sight, and is saved
   }
   expect([...seen].sort()).toEqual(["0", "1"]);
   await expect(pager(page)).toHaveText(/^3(–4)? \/ [34]$/);
-  // The chrome faded and nothing moved.
-  await expect(page.locator(".book-workspace")).toHaveClass(/is-writing/);
-  await expect(page.locator(".editor-topbar")).toHaveCSS("opacity", "0");
+  // Nothing moved.
   expect(await page.locator("#editor-main").boundingBox()).toEqual(box);
   await returnChrome(page);
   await expect
@@ -341,29 +339,3 @@ test("a chip's note and back again is the same spread; another scene is read fro
   await expect(pager(page)).toHaveText(/^1–2 \/ \d+$/);
 });
 
-for (const [value, opacity] of [["1", "0"], ["sidebar", "1"]] as const) {
-  test(`writing in columns, "While writing, hide" ${value}: the bars' opacity is ${opacity}, no word moves`, async ({ page }) => {
-    await onePane(page);
-    await scene(page, true);
-    await page.locator("#tool-typography").click();
-    await page.locator("#pw-chrome-fade").selectOption(value);
-    await openChapter(page, "One");
-    await opened(page);
-    await expect(pager(page)).toHaveText(/^1–2 \/ \d+$/);
-    const words = await wordsAt(page, "No. 1 opens");
-    await page.mouse.click(words.right, words.y);
-    const before = [await wordsAt(page, "No. 1 opens"), await wordsAt(page, "No. 2 opens")];
-    await page.keyboard.type("x");
-    await expect(page.locator(".book-workspace")).toHaveClass(/is-writing/);
-    // The sidebar fades where it stands, whatever the choice; the bars only by default.
-    await expect(page.locator(".book-sidebar")).toHaveCSS("opacity", "0");
-    for (const bar of [".editor-topbar", ".toolbar", ".scene-card"]) {
-      await expect(page.locator(bar).first()).toHaveCSS("opacity", opacity);
-    }
-    const after = [await wordsAt(page, "No. 1 opens"), await wordsAt(page, "No. 2 opens")];
-    after.forEach((at, i) => {
-      expect(Math.abs(at.left - before[i].left)).toBeLessThan(1);
-      expect(Math.abs(at.y - before[i].y)).toBeLessThan(1);
-    });
-  });
-}

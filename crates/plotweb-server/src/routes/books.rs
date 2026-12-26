@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthSession;
 use crate::rhype::{quote, Fields};
-use crate::routes::{delete_book_beta_metadata, verify_book_ownership};
+use crate::routes::verify_book_ownership;
 use crate::AppState;
 
 pub async fn list(
@@ -554,13 +554,25 @@ pub async fn delete(
         }
     };
 
-    // Cascade: beta links/feedback/replies, then the book row (was ON DELETE
-    // CASCADE in SQLite).
-    delete_book_beta_metadata(&state, &id).await;
-    let _ = state
-        .rhype
-        .exec(format!("Book.filter(.uuid == {}).delete()", quote(&id)))
-        .await;
+    // Its beta links and what readers left through them, then the book's row. If either
+    // fails the book stays, its directory put back and its documents untouched, and the
+    // delete can be asked for again (a link already gone stays gone).
+    let unlisted = match crate::beta_delete::delete_for_book(&state, &id).await {
+        Ok(()) => state
+            .rhype
+            .exec(format!("Book.filter(.uuid == {}).delete()", quote(&id)))
+            .await
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = unlisted {
+        eprintln!("[books] book:{id}: not deleted: {e}");
+        tokio::task::spawn_blocking(move || archive.undo()).await.ok();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "the book could not be deleted", "detail": e })),
+        );
+    }
     // After the row: a checkpoint that was pending or being recorded must find the
     // book gone, or it would recreate the history just deleted.
     crate::checkpoint::delete_book_history(&state, &id).await;

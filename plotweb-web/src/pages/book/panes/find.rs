@@ -13,9 +13,12 @@
 //! - **The open chapter** is searched from `EditorHandle::doc()` — the live
 //!   document, including everything typed since the last save. Anything else
 //!   would count a chapter the author is looking at wrongly.
-//! - **Every other chapter** is searched from `AppStore::chapters`' stored
-//!   `content`, which the book load fetched for all of them. That is what makes
-//!   a whole-book search instant instead of forty round trips.
+//! - **Every other chapter** is searched from `AppStore::chapters`' `content`:
+//!   what the book load fetched for all of them, replaced as the panel opens by
+//!   what this device stores (`local_book::texts_from_device`), which is newer
+//!   and there without the server too. That is what makes a whole-book search
+//!   instant instead of forty round trips. One that is not on this device is
+//!   listed as not searched.
 //!
 //! Both go through [`crate::find::doc`], which builds the second the way the
 //! editor would build it — so a result row for an unopened chapter can be
@@ -174,7 +177,9 @@ pub(in crate::pages::book) fn run_search(state: BookState, store: AppStore) {
                 find::find_in_doc(&pane.handle.get().doc(), &query, opts),
                 !crate::local_store::no_text(pane.id),
             )
-        } else if crate::unreadable::is(&chapter.id) {
+        } else if crate::unreadable::is(&chapter.id)
+            || crate::local_book::text_unknown(&state.bid_signal.get(), &chapter)
+        {
             (Vec::new(), false)
         } else {
             match find::find_in_chapter_content(&chapter.content, &query, opts) {
@@ -294,6 +299,11 @@ pub(in crate::pages::book) fn open(state: BookState, store: AppStore, book_scope
         .set(book_scope || open_chapter_id(state).is_none());
     state.find_open.set(true);
     run_search(state, store);
+    crate::local_book::texts_from_device(&state.bid_signal.get(), store, move || {
+        if state.live() && state.find_open.get() && !busy(state) {
+            run_search(state, store);
+        }
+    });
     focus_query_field();
 }
 
@@ -830,6 +840,10 @@ fn group_block(
         group.hits.len().to_string()
     } else if crate::unreadable::is(&group.chapter_id) {
         "can\u{2019}t be read — not searched".to_string()
+    } else if store.chapters.with(|cs| {
+        cs.iter().any(|c| c.id == group.chapter_id && crate::local_book::text_unknown(&state.bid_signal.get(), c))
+    }) {
+        "not on this device — not searched".to_string()
     } else {
         "legacy format — not searched".to_string()
     };

@@ -167,13 +167,14 @@ test("a comment is made and read in the right-hand column", async ({ page, brows
     const mark = reader.locator("mark.rd-mark", { hasText: words });
     await expect(mark).toBeVisible();
     await mark.click();
-    const popover = reader.locator(".feedback-tooltip", { hasText: "Said on the right." });
-    await expect(popover).toBeVisible();
-    // By the words, and on the screen.
-    const [box, at] = [(await popover.boundingBox())!, (await mark.boundingBox())!];
-    expect(box.x + box.width).toBeLessThanOrEqual(WIDE.width);
-    expect(box.x).toBeGreaterThan(WIDE.width / 2 - 20);
-    expect(Math.abs(box.y - (at.y + at.height))).toBeLessThan(60);
+    // The sidebar leaves room for one column: the one the words are in.
+    await expect(reader.locator(".reader-fb-card")).toContainText("Said on the right.");
+    await expect(folio(reader)).toHaveText(/^2 \/ \d+$/);
+    expect((await inSight(reader)).flat()).toEqual(right);
+    // Closed again: the spread that column is in.
+    await reader.locator(".reader-topbar .reader-fb-toggle").click();
+    await expect(folio(reader)).toHaveText(/^1–2 \/ \d+$/);
+    expect((await inSight(reader))[1]).toEqual(right);
   } finally {
     await context.close();
   }

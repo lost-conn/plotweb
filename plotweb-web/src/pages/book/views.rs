@@ -13,6 +13,7 @@ use crate::api;
 use crate::store::AppStore;
 
 use super::BookPane;
+use super::passages::Passage;
 use super::state::{BookState, PaneState};
 use super::{flush, panes, scene_card, scene_nav, surface};
 
@@ -107,21 +108,17 @@ pub(super) fn beta_readers(__scope: &mut RenderScope, state: BookState, store: A
         move |id: String| move || author_reply(state, &id),
         move |id: String| move || resolve_feedback(state, &id),
         move |id: String| move || delete_feedback(state, &id),
-        move |chapter: String, text: String, context: String| {
-            move || navigate_to_feedback(state, store, &chapter, &text, &context)
-        },
+        move |chapter: String, passage: Passage| move || navigate_to_feedback(state, store, &chapter, &passage),
     )
 }
 
 /// Navigate to a feedback item: switch to the chapter editor, open the feedback sidebar,
 /// and scroll to the quoted text after content loads.
-fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, selected_text: &str, context_block: &str) {
-    let quote = (selected_text.to_string(), context_block.to_string());
+fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, passage: &Passage) {
     let here = state.here();
     // Already viewing this chapter: just scroll. (One pane; beside others it is found below.)
     if here.scene().as_deref() == Some(chapter_id) {
-        panes::editor::scroll_to_text_in_editor(here, selected_text, context_block);
-        state.show_feedback_sidebar.set(true);
+        open_rail_at(state, here, passage);
         return;
     }
     // Otherwise switch chapter and scroll after load — an exit from whatever was open
@@ -131,9 +128,42 @@ fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, sel
     let shown = state.layout.with(|l| l.find(&view)).and_then(|id| state.pane(id));
     let opened_in = super::stage::place(state, store, &view, super::stage::How::pressed_beside());
     let Some(pane) = shown.or(opened_in) else { return };
-    state.pending_feedback_scroll.set(Some(quote));
+    if shown.is_some() {
+        panes::chapters::do_switch_chapter_inner(state, store, pane, chapter_id, None);
+        open_rail_at(state, pane, passage);
+        return;
+    }
+    state.pending_feedback_scroll.set(Some(passage.clone()));
     pane.tools.show_feedback_sidebar.set(true);
     panes::chapters::do_switch_chapter_inner(state, store, pane, chapter_id, Some(state.pending_feedback_scroll));
+}
+
+/// The rail of `pane`, which shows the scene already, and `passage` in its text: once the text
+/// is laid out beside a rail that was closed, which would take the words out of sight again.
+fn open_rail_at(state: BookState, pane: PaneState, passage: &Passage) {
+    let closed = !untracked(|| pane.tools.show_feedback_sidebar.get());
+    panes::editor::show_feedback(state, pane, true);
+    let scene = pane.scene();
+    let passage = passage.clone();
+    let scroll = move || panes::editor::scroll_to_text_in_editor(pane, &passage);
+    if !closed {
+        return scroll();
+    }
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(super::bars::DRAWN_MS, move || {
+            if state.live() && untracked(|| pane.scene()) == scene {
+                scroll();
+            }
+        })
+    });
+}
+
+/// Whether the server did it; if not, that and why is said over the page.
+fn done<T>(result: &Result<T, api::ApiError>, not_done: &str) -> bool {
+    if let Err(e) = result {
+        crate::local_book::notice(e.after(not_done));
+    }
+    result.is_ok()
 }
 
 fn resolve_feedback(state: BookState, feedback_id: &str) {
@@ -142,7 +172,7 @@ fn resolve_feedback(state: BookState, feedback_id: &str) {
         &format!("/api/books/{}/feedback/{}/resolve", state.bid_signal.get(), fid),
         &serde_json::json!({}),
         move |result| {
-            if state.live() && result.is_ok() {
+            if state.live() && done(&result, "The comment was not changed.") {
                 state.beta_feedback.update(|fb| {
                     if let Some(f) = fb.iter_mut().find(|x| x.id == fid) {
                         f.resolved = !f.resolved;
@@ -158,7 +188,7 @@ fn delete_feedback(state: BookState, feedback_id: &str) {
     api::delete_req::<serde_json::Value>(
         &format!("/api/books/{}/feedback/{}", state.bid_signal.get(), fid),
         move |result| {
-            if state.live() && result.is_ok() {
+            if state.live() && done(&result, "The comment was not deleted.") {
                 state.beta_feedback.update(|fb| fb.retain(|x| x.id != fid));
             }
         },
@@ -166,20 +196,29 @@ fn delete_feedback(state: BookState, feedback_id: &str) {
 }
 
 fn author_reply(state: BookState, feedback_id: &str) {
-    let content = state.reply_drafts.get().get(feedback_id).cloned().unwrap_or_default();
-    if content.trim().is_empty() {
+    let content = state.reply_drafts.with(|m| m.get(feedback_id).map(|text| text.trim().to_string())).unwrap_or_default();
+    if content.is_empty() {
         return;
     }
     state.reply_drafts.update(|m| {
         m.remove(feedback_id);
     });
+    let id = feedback_id.to_string();
     let bid = state.bid_signal.get();
     let refresh = format!("/api/books/{bid}/feedback");
     api::post::<_, serde_json::Value>(
         &format!("/api/books/{bid}/feedback/{feedback_id}/replies"),
-        &CreateBetaReplyRequest { content },
+        &CreateBetaReplyRequest { content: content.clone() },
         move |result| {
-            if !state.live() || result.is_err() {
+            if !state.live() {
+                return;
+            }
+            if !done(&result, "The reply was not sent.") {
+                // What was written goes back where it was, before what was begun since.
+                state.reply_drafts.update(|m| {
+                    let begun = m.remove(&id).filter(|text| !text.trim().is_empty());
+                    m.insert(id, begun.map_or(content.clone(), |text| format!("{content}\n\n{text}")));
+                });
                 return;
             }
             api::get::<Vec<BetaFeedback>>(&refresh, move |fb_result| {

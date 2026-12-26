@@ -101,8 +101,14 @@ pub(crate) fn back_online() {
 }
 
 fn run_retry() {
-    let Some(retry) = RETRY.with(|r| r.borrow_mut().take()) else { return };
+    let Some(mut retry) = RETRY.with(|r| r.borrow_mut().take()) else { return };
     rinch_core::clear_timeout(retry.timer);
+    // Nor while the server has not said who is signed in: it runs once it has.
+    if is_current(retry.token) && crate::session::unconfirmed() {
+        retry.timer = rinch_core::reactive::unowned(|| rinch_core::set_timeout(delay_ms(5), run_retry));
+        RETRY.with(|r| *r.borrow_mut() = Some(retry));
+        return;
+    }
     // Never for a session the author has signed out of (the server may not have heard yet).
     if is_current(retry.token) && !crate::logout::pending() {
         (retry.run)();

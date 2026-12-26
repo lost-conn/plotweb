@@ -7,10 +7,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use plotweb_common::link_limit::{Limit, Place, Stop};
 use plotweb_common::tree::{
     Kind, ManuscriptMeta, MoveRefusal, NOTES_ROOT, NodeId, Numbering, Recovery, TRASH_ROOT, Tree,
 };
-use plotweb_crdt::project::{Project, binder};
+use plotweb_crdt::project::{Project, binder, native};
 
 /// Which part of the binder a row is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +129,48 @@ impl BinderRow {
     }
 }
 
+/// Which manuscripts are not spellchecked (`plotweb_crdt::project::spellcheck`), published
+/// for every open project, with its binder or without.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Spelling {
+    /// The roots of the manuscripts with it off. Empty, so is all the rest.
+    off: BTreeSet<String>,
+    /// The manuscript each node is in (kept only while some manuscript has it off).
+    of: BTreeMap<String, String>,
+    primary: Option<String>,
+}
+
+impl Spelling {
+    pub fn of(project: &Project, view: &BinderView) -> Spelling {
+        let off: BTreeSet<String> = view
+            .manuscripts
+            .iter()
+            .filter(|(root, _)| !plotweb_crdt::project::spellcheck::on(project, root))
+            .map(|(root, _)| root.clone())
+            .collect();
+        if off.is_empty() {
+            return Spelling::default();
+        }
+        let of = view.manuscript_of.iter().map(|(node, root)| (node.clone(), root.clone())).collect();
+        Spelling { off, of, primary: view.primary.clone() }
+    }
+
+    /// Whether manuscript `root` is spellchecked.
+    pub fn manuscript(&self, root: &str) -> bool {
+        !self.off.contains(root)
+    }
+
+    /// Whether an editor showing `node` (`None` for a note) is spellchecked, in a pane
+    /// whose open manuscript is `open`: by the node's own manuscript, else the open one,
+    /// else the primary.
+    pub fn editor(&self, node: Option<&str>, open: Option<&str>) -> bool {
+        node.and_then(|id| self.of.get(id).map(String::as_str))
+            .or(open)
+            .or(self.primary.as_deref())
+            .is_none_or(|root| self.manuscript(root))
+    }
+}
+
 /// Everything the binder renders.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BinderView {
@@ -169,6 +212,12 @@ pub struct BinderView {
     pub appears: BTreeMap<String, crate::scenes_model::AppearsView>,
     /// The manuscripts in binder order: (root id, title).
     pub manuscript_titles: Vec<(String, String)>,
+    /// The notes filed inside a chapter (excluded, with no role), which the notes list
+    /// (`AppStore::notes`) leaves out: Connections joins them like any other.
+    pub local_notes: Vec<plotweb_common::Note>,
+    /// Every node's place among them all by when it was made ([`Project::oldest_first`]):
+    /// what the map of Connections places the notes by.
+    pub ages: HashMap<String, usize>,
     /// Every node of every manuscript, collapsed ones' children too, depth first (the
     /// manuscript filter's walk, P8d: [`filter_rows`]).
     pub ms_nodes: Vec<MsNode>,
@@ -274,6 +323,7 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
     view.stored_primary = meta.primary.map(|m| m.0);
     (view.cards, view.named) = crate::scene_card_model::collect(&tree);
     view.statuses = project.statuses();
+    view.ages = project.oldest_first().into_iter().enumerate().map(|(i, id)| (id, i)).collect();
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     for root in tree.manuscripts() {
         let meta = metas.get(root).cloned().unwrap_or_default();
@@ -304,6 +354,9 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
         for id in tree.subtree(root.as_str()) {
             view.manuscript_of.insert(id.0.clone(), root.0.clone());
             let Some(record) = tree.record(id.as_str()) else { continue };
+            if record.role.is_none() && native::is_note(&tree, id.as_str()) {
+                view.local_notes.push(crate::local_book::record_as_note(book_id, record));
+            }
             view.ms_nodes.push(MsNode {
                 parent: (id != *root).then(|| tree.parent(id.as_str()).map(|p| p.0.clone())).flatten(),
                 card: plotweb_common::tree::cards::has_card(&tree, id.as_str()),
@@ -1192,11 +1245,80 @@ pub fn link_unit(meta: Option<&ManuscriptMeta>) -> String {
     meta.and_then(|m| m.levels.first()).map_or_else(|| "chapter".to_string(), |l| l.to_lowercase())
 }
 
-/// How far a link reads: "Access: up to chapter 3", "Access: all chapters".
-pub fn link_access(max_chapter_index: Option<i64>, unit: &str) -> String {
-    match max_chapter_index {
-        Some(max) => format!("Access: up to {unit} {}", max + 1),
-        None => format!("Access: all {}", plural(unit)),
+/// How far a link reads: "Access: up to Low water", "Access: all chapters".
+pub fn link_access(link: &plotweb_common::BetaReaderLink, unit: &str) -> String {
+    let to = match (&link.limit, link.max_chapter_index) {
+        (_, None) => format!("all {}", plural(unit)),
+        (Some(plotweb_common::LinkLimit { after: Some(title), .. }), _) => format!("up to {title}"),
+        (Some(plotweb_common::LinkLimit { gone: Some(_), .. }), _) => "nothing".to_string(),
+        (_, Some(max)) if max < 0 => "nothing".to_string(),
+        // An older server, or a title that could not be read there.
+        (_, Some(max)) => format!("up to {unit} {}", max + 1),
+    };
+    format!("Access: {to}")
+}
+
+/// What the author is told of a link whose chapter is gone; `None` for any other.
+pub fn link_gone(link: &plotweb_common::BetaReaderLink) -> Option<String> {
+    let limit = link.limit.as_ref()?;
+    let gone = limit.gone.as_ref()?;
+    let now = match &limit.after {
+        Some(title) => format!("The link stops after \u{201c}{title}\u{201d} now, and chapters added since are not shown."),
+        None => "Nothing before it is left, so the link shows nothing now.".to_string(),
+    };
+    Some(format!("\u{201c}{gone}\u{201d}, where this link stopped, is not in the manuscript any more. {now} Edit the link to choose again."))
+}
+
+/// A place a beta link may stop at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StopRow {
+    pub id: String,
+    pub numeral: Option<u32>,
+    pub title: String,
+    /// 1 for the top level.
+    pub depth: usize,
+}
+
+impl BinderView {
+    /// Every row below manuscript `root`, excluded ones too.
+    fn below<'a>(&'a self, root: &'a str) -> impl Iterator<Item = &'a BinderRow> {
+        self.open_rows
+            .iter()
+            .filter(move |r| r.depth > 0 && matches!(&r.area, Area::Manuscript(m) if m == root))
+    }
+
+    /// Where manuscript `root`'s readers may be stopped: what they are shown of it.
+    pub fn stops(&self, root: &str) -> Vec<StopRow> {
+        let titled = |t: &str| if t.trim().is_empty() { "Untitled".to_string() } else { t.to_string() };
+        self.below(root)
+            .filter(|r| r.included)
+            .map(|r| StopRow { id: r.id.clone(), numeral: r.numeral, title: titled(&r.title), depth: r.depth })
+            .collect()
+    }
+
+    /// Manuscript `root` as a limit is asked of it.
+    pub fn places(&self, root: &str) -> Vec<Place> {
+        let mut top = -1;
+        self.below(root)
+            .map(|r| {
+                top += i64::from(r.depth == 1);
+                Place { id: r.id.clone(), depth: r.depth, shown: r.included, top }
+            })
+            .collect()
+    }
+
+    /// The title of `id`, while it is in manuscript `root` (excluded or not).
+    pub fn title_in(&self, root: &str, id: &str) -> Option<String> {
+        let row = self.below(root).find(|r| r.id == id)?;
+        Some(if row.title.trim().is_empty() { "Untitled".to_string() } else { row.title.clone() })
+    }
+
+    /// What the first `n` parts of manuscript `root` end with.
+    pub fn title_of_first(&self, root: &str, n: u64) -> Option<String> {
+        match Limit::First(i64::try_from(n).ok()? - 1).reach(&self.places(root)).stop {
+            Stop::After(id) => self.title_in(root, &id),
+            _ => None,
+        }
     }
 }
 
@@ -1503,9 +1625,10 @@ pub fn export_docs(tree: &Tree, root: &str, chosen: Option<&[String]>) -> BTreeS
         .collect()
 }
 
-/// The export sheet's button.
-pub fn export_button_label(chosen: usize) -> String {
-    format!("Export {chosen} chapter{}", if chosen == 1 { "" } else { "s" })
+/// The export sheet's button, `unit` being what it offers ([`link_unit`]: the open
+/// manuscript's top-level sections).
+pub fn export_button_label(chosen: usize, unit: &str) -> String {
+    format!("Export {chosen} {}", if chosen == 1 { unit.to_string() } else { plural(unit) })
 }
 
 #[cfg(test)]
@@ -1602,9 +1725,12 @@ mod tests {
         plotweb_crdt::project::binder::set_excluded(&mut p, "c2", true).unwrap();
         assert_eq!(docs(&p, None), ["chapter:c1", "chapter:c3"], "an excluded one is not printed");
 
-        assert_eq!(export_button_label(0), "Export 0 chapters");
-        assert_eq!(export_button_label(1), "Export 1 chapter");
-        assert_eq!(export_button_label(2), "Export 2 chapters");
+        assert_eq!(export_button_label(0, "chapter"), "Export 0 chapters");
+        assert_eq!(export_button_label(1, "chapter"), "Export 1 chapter");
+        assert_eq!(export_button_label(2, "chapter"), "Export 2 chapters");
+        let parts = ManuscriptMeta { levels: vec!["Part".into(), "Chapter".into()], ..Default::default() };
+        assert_eq!(export_button_label(1, &link_unit(Some(&parts))), "Export 1 part");
+        assert_eq!(export_button_label(3, &link_unit(Some(&parts))), "Export 3 parts");
         let one = ["\u{201c}One\u{201d}".to_string()];
         assert!(stuck_message(SendFor::Export, &one, false).starts_with("Nothing was exported: "));
         assert!(stuck_message(SendFor::Export, &one, true).ends_with("Sign in again to send them, then export."));
@@ -1683,6 +1809,18 @@ mod tests {
         apply(&mut p, |p| binder::set_role(p, "c3", None)).unwrap();
         assert_eq!(build("b", &p).row("c3").unwrap().opens, Opens::Note);
         assert_eq!(opens_of(&p.tree(), &m), Some(Opens::Manuscript));
+    }
+
+    #[test]
+    fn a_note_inside_a_chapter_is_listed_and_no_other_node_is() {
+        let mut p = book();
+        apply(&mut p, |p| binder::create(p, "l1", "Local", "c1", 0, NewNode::Note)).unwrap();
+        // Excluded, but a scene with a card still.
+        apply(&mut p, |p| binder::set_excluded(p, "c2", true)).unwrap();
+        let v = build("b", &p);
+        assert_eq!(v.local_notes.iter().map(|n| n.title.as_str()).collect::<Vec<_>>(), ["Local"]);
+        apply(&mut p, |p| binder::delete(p, "l1")).unwrap();
+        assert!(build("b", &p).local_notes.is_empty());
     }
 
     #[test]
@@ -2048,14 +2186,10 @@ mod tests {
             book_id: "b".into(),
             token: "t".into(),
             reader_name: "Wren".into(),
-            max_chapter_index: None,
             active,
-            created_at: String::new(),
             pinned_commit: pinned.map(str::to_string),
-            user_id: None,
-            username: None,
             manuscript_id: ms.map(str::to_string),
-            allow_downloads: false,
+            ..Default::default()
         }
     }
 
@@ -2081,23 +2215,72 @@ mod tests {
 
     #[test]
     fn a_links_limit_is_told_in_its_own_manuscripts_top_level() {
+        use plotweb_common::LinkLimit;
         let mut v = BinderView { book_id: "b".into(), ..Default::default() };
         assert_eq!(link_root(&v, &link(None, true, None)), "b", "none recorded: the book's own root");
         v.stored_primary = Some("ms1".into());
         assert_eq!(link_root(&v, &link(Some(""), true, None)), "ms1");
         assert_eq!(link_root(&v, &link(Some("ms2"), true, None)), "ms2");
         let parts = ManuscriptMeta { levels: vec!["Part".into(), "Chapter".into()], ..Default::default() };
-        assert_eq!(link_access(Some(2), &link_unit(Some(&parts))), "Access: up to part 3");
-        assert_eq!(link_access(None, &link_unit(Some(&parts))), "Access: all parts");
-        assert_eq!(link_access(None, &link_unit(None)), "Access: all chapters");
+        let mut l = link(None, true, None);
+        assert_eq!(link_access(&l, &link_unit(Some(&parts))), "Access: all parts");
+        assert_eq!(link_access(&l, &link_unit(None)), "Access: all chapters");
+        l.max_chapter_index = Some(2);
+        assert_eq!(link_access(&l, &link_unit(Some(&parts))), "Access: up to part 3", "an older server");
+        l.limit = Some(LinkLimit { after: Some("Low water".into()), ..Default::default() });
+        assert_eq!((link_access(&l, "part").as_str(), link_gone(&l)), ("Access: up to Low water", None));
+        l.limit = Some(LinkLimit { node: Some("x".into()), after: Some("Low water".into()), gone: Some("Flood".into()) });
+        assert_eq!(link_access(&l, "part"), "Access: up to Low water");
+        assert_eq!(
+            link_gone(&l).as_deref(),
+            Some("\u{201c}Flood\u{201d}, where this link stopped, is not in the manuscript any more. The link stops after \u{201c}Low water\u{201d} now, and chapters added since are not shown. Edit the link to choose again.")
+        );
+        l.limit = Some(LinkLimit { node: Some("x".into()), after: None, gone: Some("Flood".into()) });
+        assert_eq!(link_access(&l, "part"), "Access: nothing");
+        assert!(link_gone(&l).unwrap().contains("shows nothing now"));
+    }
+
+    #[test]
+    fn a_links_stops_are_what_its_readers_see_and_its_places_all_there_is() {
+        let (mut p, m) = two_manuscripts();
+        apply(&mut p, |p| binder::set_excluded(p, "t1", true)).unwrap();
+        apply(&mut p, |p| binder::create(p, "s2", "Storm", "t2", 0, NewNode::Section)).unwrap();
+        let v = build("b", &p);
+        let stops: Vec<_> = v.stops("ms2").into_iter().map(|s| (s.id, s.title, s.depth)).collect();
+        assert_eq!(stops, [("t2".into(), "Flood".into(), 1), ("s2".into(), "Storm".into(), 2)]);
+        assert_eq!(v.places("ms2"), plotweb_common::link_limit::places(&p.tree(), "ms2"));
+        assert_eq!(v.title_in("ms2", "t1").as_deref(), Some("Low water"), "excluded, and still in it");
+        assert_eq!(v.title_in(&m, "t1"), None);
+        assert_eq!(v.title_of_first("ms2", 2).as_deref(), Some("Flood"));
+        assert_eq!(v.title_of_first("ms2", 9).as_deref(), Some("Flood"));
+    }
+
+    #[test]
+    fn an_editor_is_spellchecked_by_its_own_manuscript_else_the_open_one() {
+        let (mut p, m) = two_manuscripts();
+        assert_eq!(Spelling::of(&p, &build("b", &p)), Spelling::default(), "everything is on");
+        p.change(|p| plotweb_crdt::project::spellcheck::set(p, "ms2", false)).unwrap();
+        let v = build("b", &p);
+        let s = Spelling::of(&p, &v);
+        assert!(s.manuscript(&m) && !s.manuscript("ms2"));
+        let in_ms2 = v.manuscript_of.iter().find(|(id, root)| *root == "ms2" && *id != "ms2").map(|(id, _)| id.clone());
+        let in_m = v.manuscript_of.iter().find(|(id, root)| **root == m && **id != m).map(|(id, _)| id.clone());
+        // A scene goes by its own manuscript, whichever is open.
+        assert!(!s.editor(Some(&in_ms2.expect("a part of ms2")), Some(&m)));
+        assert!(s.editor(Some(&in_m.expect("a part of the first")), Some("ms2")));
+        // A note, and a node in no manuscript, by the open one, else the primary.
+        assert!(!s.editor(None, Some("ms2")));
+        assert!(!s.editor(Some("a-note"), Some("ms2")));
+        assert!(s.editor(None, Some(&m)));
+        assert!(s.editor(None, None), "the primary is on");
     }
 
     #[test]
     fn the_view_says_what_each_manuscripts_new_links_start_from() {
-        use plotweb_common::link_defaults::LinkDefaults;
+        use plotweb_common::link_defaults::{LinkDefaults, StartLimit};
         let (mut p, m) = two_manuscripts();
         assert!(build("b", &p).link_defaults.is_empty());
-        let want = LinkDefaults { limit: Some(3), pinned: false };
+        let want = LinkDefaults { limit: StartLimit::First(3), pinned: false };
         p.change(|p| plotweb_crdt::project::link_defaults::set(p, "ms2", &want)).unwrap();
         let v = build("b", &p);
         assert_eq!(v.link_defaults.get("ms2"), Some(&want));

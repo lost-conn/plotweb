@@ -1,6 +1,6 @@
 import { test, expect, Browser, Page } from "@playwright/test";
 import { createBetaLink, createBook, importChapters, openSheet, registerNewUser, typeInEditor } from "./helpers";
-import { chrome, menu, row, typeTitle } from "./binder-helpers";
+import { menu, row, typeTitle } from "./binder-helpers";
 import { asReader, contents, openContents } from "./reader-helpers";
 
 /**
@@ -33,7 +33,6 @@ const visibleSheet = (page: Page) => page.locator(".pw-sheet-body:visible");
 
 /** Make a manuscript with the + beside Manuscript. */
 async function newManuscript(page: Page, title: string, stack?: string) {
-  await chrome(page);
   await openSheet(page);
   await newManuscriptButton(page).click();
   const sheet = visibleSheet(page);
@@ -78,7 +77,6 @@ test("make Tidewater, write in it on two devices, delete it under a beta reader,
   const primary = (await manuscripts(page, bookId))[0].id;
 
   // New manuscript: its stack set in the dialog (it starts with The Salt Road's).
-  await chrome(page);
   await newManuscriptButton(page).click();
   await expect(visibleSheet(page).locator("input[placeholder='Chapter › Scene']")).toHaveValue("Chapter");
   await expect(visibleSheet(page)).toContainText("copied from The Salt Road");
@@ -120,7 +118,6 @@ test("make Tidewater, write in it on two devices, delete it under a beta reader,
   await other.context().close();
 
   // A beta link reading Tidewater.
-  await chrome(page);
   await row(page, "Tidewater").locator(".brow").click();
   await row(page, "Tidewater").locator(".breaders").click();
   await expect(page.locator("#beta-links-for")).toHaveText("A new link reads Tidewater.");
@@ -144,7 +141,6 @@ test("make Tidewater, write in it on two devices, delete it under a beta reader,
   // The pane showing Beta readers keeps it (split panes, on by default since P10f), and
   // the manuscript's view is The Salt Road's.
   await expect(page.locator(".pane .chapters-pane-header", { hasText: "Beta Readers" })).toHaveCount(1);
-  await chrome(page);
   await row(page, "The Salt Road").locator(".brow").click();
   await expect(header(page)).toContainText("The Salt Road");
   await expect.poll(async () => (await manuscripts(page, bookId)).map((m) => m.id), { timeout: 30_000 }).toEqual([primary]);
@@ -158,13 +154,11 @@ test("make Tidewater, write in it on two devices, delete it under a beta reader,
   await expect(reader.locator(".reader-error")).toContainText("The author has taken this manuscript down for now.", { timeout: 15_000 });
 
   // Its trash row: History (read-only) and Restore.
-  await chrome(page);
   await page.locator("#binder-trash").click();
   const trashed = row(page, "Tidewater");
   await expect(trashed.locator(".brestore", { hasText: "History" })).toBeVisible();
   await trashed.locator(".brestore", { hasText: "History" }).click();
   await expect(page.locator("#history-trashed")).toContainText("Tidewater is in the trash.");
-  await chrome(page);
   await row(page, "Tidewater").locator(".brestore", { hasText: "Restore" }).click();
   await expect(page.locator("#binder .badd")).toHaveCount(2);
   await expect.poll(async () => (await manuscripts(page, bookId)).length, { timeout: 30_000 }).toBe(2);

@@ -1,18 +1,23 @@
-//! Editor pane: the chapter prose surface, its topbar (title, word count, save
-//! status) and the feedback sidebar. Also home to
+//! Editor pane: the chapter prose surface, its header (title, scene card), its footer (word
+//! count, save status) and the feedback rail. Also home to
 //! `scroll_to_text_in_editor` (which highlights the words: `quote_highlight`), shared with the
 //! feedback cards (`super::super::feedback`) that jump into this pane.
 
 use rinch::prelude::*;
+use rinch_core::untracked;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 
 use crate::pages::editor_utils;
 use crate::rinch_backend::{Editor, ScrollAlign};
 
+use super::super::passages::{self, Passage};
 use super::super::quote_highlight;
 use super::super::sigils;
+use super::super::{bars, scene_card};
 use super::super::state::{BookState, PaneState, SpellMenu};
 use super::super::BookPane;
+use crate::chrome_settings::Bar;
+use crate::scene_card_model::HeaderPlace;
 use crate::store::AppStore;
 use super::super::feedback::editor_feedback_item;
 
@@ -43,16 +48,17 @@ fn focus_editor_from_blank_click(handle: &crate::rinch_backend::EditorHandle) {
     handle.focus();
 }
 
-/// Scroll `pane`'s editor to the words a comment quotes and highlight them for a moment
-/// (`quote_highlight`), told apart by `context_block` if the scene has them more than once.
+/// Scroll `pane`'s editor to the passage a comment is about, or the spot it was at, and
+/// highlight it for a moment (`quote_highlight`).
 ///
 /// While the scene is still being opened this waits: the document stored here replaces the
 /// text on screen when it comes (`local_store::attach_chapter`), and a highlight with it.
-pub(in crate::pages::book) fn scroll_to_text_in_editor(pane: PaneState, selected_text: &str, context_block: &str) {
+pub(in crate::pages::book) fn scroll_to_text_in_editor(pane: PaneState, passage: &Passage) {
     if !crate::local_store::waits_for_text(pane.id) {
         let handle = pane.handle.get();
-        let Some((from, to)) = quote_highlight::find(&handle.doc(), selected_text, context_block) else {
-            log::warn!("scroll_to_text: '{}' is not in the scene", truncate_chars(selected_text, 40));
+        let found = passages::locate(&handle, std::slice::from_ref(passage)).pop().flatten();
+        let Some(passages::Found { from, to, .. }) = found else {
+            log::warn!("scroll_to_text: '{}' is not in the scene", truncate_chars(&passage.quote, 40));
             return;
         };
         quote_highlight::show(&handle, from, to);
@@ -60,12 +66,12 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(pane: PaneState, selected
         handle.scroll_into_view_aligned(from, to, ScrollAlign::Fraction(1.0 / 3.0));
         return;
     }
-    let (scene, quote) = (pane.loaded.get(), (selected_text.to_string(), context_block.to_string()));
+    let (scene, passage) = (pane.loaded.get(), passage.clone());
     rinch_core::reactive::unowned(|| {
         rinch_core::set_timeout(50, move || {
             // Not once the page is left, or the pane shows something else.
             if pane.loaded.is_alive() && pane.loaded.get() == scene {
-                scroll_to_text_in_editor(pane, &quote.0, &quote.1);
+                scroll_to_text_in_editor(pane, &passage);
             }
         })
     });
@@ -93,6 +99,50 @@ fn spell_menu_style(menu: &Option<SpellMenu>) -> String {
         (menu.y - height).max(8.0)
     };
     format!("left: {left}px; top: {top}px; width: {WIDTH}px;")
+}
+
+/// Open or close `pane`'s feedback rail: its room is the text's, which stays where it was.
+pub(in crate::pages::book) fn show_feedback(state: BookState, pane: PaneState, open: bool) {
+    let rail = pane.tools.show_feedback_sidebar;
+    if untracked(|| rail.get()) == open {
+        return;
+    }
+    // Not left in a rail that is gone.
+    let had = if open { None } else { pane.find(".editor-feedback-sidebar").and_then(|r| keyboard_within(&r)) };
+    bars::keep_the_place(state, || rail.set(open));
+    if had.is_some() {
+        super::super::stage::keyboard_to(state, pane.id, true);
+    }
+}
+
+/// Whether `pane`'s formatting toolbar is there at all, collapsed or not.
+fn toolbar_drawn(state: BookState, pane: PaneState) -> bool {
+    !state.read_only.get() && !crate::local_store::no_text(pane.id)
+}
+
+fn feedback_button(__scope: &mut RenderScope, state: BookState, pane: PaneState) -> NodeHandle {
+    let rail = pane.tools.show_feedback_sidebar;
+    let press = move || show_feedback(state, pane, !untracked(|| rail.get()));
+    rsx! {
+        // As the toolbar's buttons, it leaves the keyboard in the text; but with a finger the
+        // soft keyboard goes, which would stand over the sheet.
+        div { class: "feedback-button", data-nofocus: {if crate::platform::touch_first() { "false" } else { "true" }},
+            {editor_utils::fmt_button(__scope, TablerIcon::MessageCircle, "Feedback", "", press, rail)}
+        }
+    }
+}
+
+/// What in `of` has the keyboard, if anything has.
+fn keyboard_within(of: &NodeHandle) -> Option<NodeHandle> {
+    let holder = of.active_element()?;
+    let mut at = Some(holder.clone());
+    while let Some(node) = at {
+        if node.node_id() == of.node_id() {
+            return Some(holder);
+        }
+        at = node.parent_node();
+    }
+    None
 }
 
 /// Render the Editor pane (CSS toggle, always in DOM — preserves undo history).
@@ -137,7 +187,6 @@ where
         show_feedback_sidebar,
         pending_feedback_scroll,
         reply_drafts,
-        editor_writing,
         spell_menu,
         ..
     } = state;
@@ -174,7 +223,7 @@ where
 
     let open_spell_menu = move || {
         // Nor over text its own document is about to replace: the word's place would move.
-        if !store.spellcheck_enabled.get() || state.read_only.get() || chapter_handle.get().is_read_only() {
+        if !pane.spell.get().get() || state.read_only.get() || chapter_handle.get().is_read_only() {
             spell_menu.set(None);
             return;
         }
@@ -243,16 +292,62 @@ where
         super::super::columns::turn(pane.id, by);
     };
 
+    let chips = scene_card::chips(state, store);
+    let place = scene_card::header_place(state, store, chips);
+    let header = rsx! {
+        div { class: "header-row",
+            div {
+                class: {move || match place.get() {
+                    None => "editor-topbar",
+                    Some(HeaderPlace::Beside(_)) => "editor-topbar has-card",
+                    Some(HeaderPlace::Below) => "editor-topbar has-card card-below",
+                }},
+                div {
+                    class: "editor-topbar-left",
+                    style: {move || match place.get() {
+                        Some(HeaderPlace::Beside(px)) => format!("flex: 0 0 {px}px;"),
+                        _ => String::new(),
+                    }},
+                    ActionIcon {
+                        variant: "subtle",
+                        onclick: go_back_to_chapters,
+                        {render_tabler_icon(__scope, TablerIcon::ArrowLeft, TablerIconStyle::Outline)}
+                    }
+                    if state.read_only.get() {
+                        div { class: "editor-title-read", {move || chapter_title.get()} }
+                    } else {
+                        TextInput {
+                            class: "editor-title-input",
+                            value_fn: move || chapter_title.get(),
+                            oninput: move |v: String| save_chapter_title_inline(v),
+                        }
+                    }
+                }
+                {scene_card::render(__scope, state, store, chips)}
+            }
+            // Beside the text's own tools, unless there are none to stand beside.
+            if !toolbar_drawn(state, pane) && !current_chapter_feedback().is_empty() {
+                {feedback_button(__scope, state, pane)}
+            }
+        }
+    };
+    let header = bars::slot(__scope, state, store, pane, Bar::Header, || "", header);
+    let toolbar = editor_utils::editor_toolbar(__scope, chapter_handle.get(), book_id.clone(), schedule_chapter_autosave);
+    let toolbar = rsx! {
+        div { class: "toolbar-row",
+            {toolbar}
+            // Outside `.toolbar`, which scrolls sideways or wraps: always in sight, over the rail.
+            if toolbar_drawn(state, pane) && !current_chapter_feedback().is_empty() {
+                {feedback_button(__scope, state, pane)}
+            }
+        }
+    };
+    let toolbar_style = move || super::super::surface::toolbar_style(pane.id);
+    let toolbar = bars::slot(__scope, state, store, pane, Bar::Toolbar, toolbar_style, toolbar);
+
     let layout = rsx! {
         div {
-            // Beside other panes the chrome only fades (STAGE_CSS): no pane changes size
-            // because one is written in. Nor with the two-column switch on (COLUMNS_CSS), and with
-            // only the sidebar fading nothing here does.
-            class: {move || if editor_writing.get()
-                && !state.beside()
-                && !store.editor_columns.get()
-                && store.chrome_fade.get().fades_toolbar()
-            { "editor-layout is-writing" } else { "editor-layout" }},
+            class: "editor-layout",
             style: {move || if matches!(active_pane.get(), BookPane::Editor(_)) { "" } else { "display:none;" }},
             data-pane: {pane.id.to_string()},
 
@@ -296,32 +391,7 @@ where
                 }
             }
 
-            div { class: "editor-topbar",
-                div { class: "editor-topbar-left",
-                    ActionIcon {
-                        variant: "subtle",
-                        onclick: go_back_to_chapters,
-                        {render_tabler_icon(__scope, TablerIcon::ArrowLeft, TablerIconStyle::Outline)}
-                    }
-                    if state.read_only.get() {
-                        div { class: "editor-title-read", {move || chapter_title.get()} }
-                    } else {
-                        TextInput {
-                            class: "editor-title-input",
-                            value_fn: move || chapter_title.get(),
-                            oninput: move |v: String| save_chapter_title_inline(v),
-                        }
-                    }
-                }
-                if !current_chapter_feedback().is_empty() {
-                    ActionIcon {
-                        variant: {move || if show_feedback_sidebar.get() { "filled".to_string() } else { "subtle".to_string() }},
-                        size: "sm",
-                        onclick: move || show_feedback_sidebar.update(|v| *v = !*v),
-                        {render_tabler_icon(__scope, TablerIcon::MessageCircle, TablerIconStyle::Outline)}
-                    }
-                }
-            }
+            {header}
 
             // The binder's banners (P7c): excluded, cut, no text yet, beyond the stack. Or,
             // without a binder, that this can only be read.
@@ -331,19 +401,13 @@ where
                 {super::super::binder::render_editor_banner(__scope, state, store, pane)}
             }
 
-            // The scene card (P8b): chips and synopsis, folded to a line on a phone.
-            // Hidden on a book that can only be read here, and on a node without one.
-            {super::super::scene_card::render(__scope, state, store)}
-            {super::super::scene_card::render_picker(__scope, state, store)}
+            // What the scene card in the header opens (P8b), over the page.
+            {scene_card::render_sheet(__scope, state, store, chips)}
+            {scene_card::render_picker(__scope, state, store)}
 
-            // Formatting toolbar: no selection-driven popover — see the doc comment
-            // on `editor_toolbar` in editor_utils.rs. Anchoring to the caret *is*
-            // possible (the note editor's sigil menu does it); what rinch has no
-            // notification for is a selection changing, which is exactly the moment a
-            // selection popover would need to appear. The toolbar fades with the rest
-            // of the chrome instead, via the shared `is-writing` class.
-            // Hidden (CSS, `.is-read-only`) in a book that can only be read.
-            {editor_utils::editor_toolbar(__scope, chapter_handle.get(), book_id.clone(), schedule_chapter_autosave)}
+            // Not drawn (CSS, `.is-read-only`) in a book that can only be read, nor while
+            // there is no text to format (`surface::toolbar_style`).
+            {toolbar}
 
             // Which notes say this chapter dramatises them — the `@` edges read from
             // the manuscript side. Mounted only when there are any, on the same
@@ -366,25 +430,96 @@ where
                 }
             }
 
-            div {
-                style: "display: flex; flex: 1; overflow: hidden; position: relative;",
-                div { class: "editor-scroll",
-                    {super::super::surface::render_no_text(__scope, pane)}
-                    // Wrapper keeps the `#editor-main` id the feedback
-                    // scroll-to-text feature queries; the model-first
-                    // editor renders its text nodes inside it.
-                    div {
-                        class: "editor-content",
-                        id: "editor-main",
-                        style: {move || super::super::surface::text_style(pane.id, "")},
-                        data-surface: {pane.id.to_string()},
-                        data-mode: "scene",
-                        data-doc: {move || super::note_editor::doc_attr(state, pane)},
-                        oncontextmenu: open_spell_menu,
-                        onclick: move || focus_editor_from_blank_click(&chapter_handle.get()),
-                        Editor {
-                            editor: chapter_handle.get(),
-                            content: String::new(),
+            div { class: "editor-row",
+                div { class: "editor-text",
+                    div { class: "editor-scroll",
+                        {super::super::surface::render_no_text(__scope, pane)}
+                        // Wrapper keeps the `#editor-main` id the feedback
+                        // scroll-to-text feature queries; the model-first
+                        // editor renders its text nodes inside it.
+                        div {
+                            class: "editor-content",
+                            id: "editor-main",
+                            style: {move || super::super::surface::text_style(pane.id, "")},
+                            data-surface: {pane.id.to_string()},
+                            data-mode: "scene",
+                            data-doc: {move || super::note_editor::doc_attr(state, pane)},
+                            oncontextmenu: open_spell_menu,
+                            onclick: move || focus_editor_from_blank_click(&chapter_handle.get()),
+                            Editor {
+                                editor: chapter_handle.get(),
+                                content: String::new(),
+                            }
+                        }
+                    }
+
+                    // Under the text and only as wide as it, so the pager and the save state stay
+                    // clear of the rail. After the scroller, not in it: there it followed the
+                    // prose, and was in sight only at the end of the chapter.
+                    if store.binder.with(|b| b.is_some()) {
+                        {super::super::binder::render_children(__scope, state, store, pane)}
+                    }
+
+                    div { class: "editor-footer",
+                        div {
+                            class: "editor-word-count",
+                            {move || if crate::local_store::no_text(pane.id) {
+                                String::new()
+                            } else {
+                                let n = editor_word_count.get();
+                                format!("{n} {}", crate::binder_model::word_noun(n))
+                            }}
+                        }
+                        {super::word_goal::footer(__scope, store, pane)}
+                        if pages.get().is_some() {
+                            div { class: "columns-pager",
+                                button {
+                                    title: "Earlier columns",
+                                    aria-label: "Earlier columns",
+                                    disabled: {move || pages.get().is_none_or(|(first, _)| first == 0)},
+                                    onclick: move || turn(-1),
+                                    "\u{2039}"
+                                }
+                                span {
+                                    {move || pages.get().map(|(first, of)| crate::pages::reader_place::folio(first, 2, of)).unwrap_or_default()}
+                                }
+                                button {
+                                    title: "Later columns",
+                                    aria-label: "Later columns",
+                                    disabled: {move || pages.get().is_none_or(|(first, of)| first + 2 >= of)},
+                                    onclick: move || turn(1),
+                                    "\u{203a}"
+                                }
+                            }
+                        }
+                        div {
+                            class: {|| format!("save-indicator {}", super::super::surface::shown_status(pane.id, save_status))},
+                            {move || match super::super::surface::shown_status(pane.id, save_status) {
+                                "opening" => super::super::surface::OPENING.to_string(),
+                                "not-stored" => super::super::surface::NOT_STORED.to_string(),
+                                "saving" => "Saving...".to_string(),
+                                // "Saved" has to mean the same thing everywhere. For a
+                                // cut-over book sync is how an edit reaches the server,
+                                // so with sync off, or while the server does not take it,
+                                // this save reached this device and nothing else — say so.
+                                "saved" if saved_here_only() => {
+                                    "Saved on this device".to_string()
+                                }
+                                "saved" => "Saved".to_string(),
+                                "error" => "Save failed — retry".to_string(),
+                                // Sync is stalled: rinch cannot project this document onto
+                                // the CRDT (a task list), and in a cut-over book
+                                // sync is the only thing that carries the body. Saying
+                                // "Saved" here is the lie — the text is in this tab and
+                                // nowhere else until the content comes out. See
+                                // `pages::book::stall`.
+                                "unsupported" => "Unsaved — unsupported content".to_string(),
+                                "not-opened" => super::super::stall::NOT_OPENED.to_string(),
+                                "not-read" => super::super::surface::NOT_READ.to_string(),
+                                "not-editable" => super::super::surface::NOT_EDITABLE.to_string(),
+                                "unreadable" => super::super::surface::missing(pane).status.to_string(),
+                                _ => "Unsaved".to_string(),
+                            }}
                         }
                     }
                 }
@@ -393,14 +528,14 @@ where
                 if !current_chapter_feedback().is_empty() {
                     div {
                         class: {move || if show_feedback_sidebar.get() { "editor-feedback-backdrop open" } else { "editor-feedback-backdrop" }},
-                        onclick: move || show_feedback_sidebar.set(false),
+                        onclick: move || show_feedback(state, pane, false),
                     }
                 }
 
                 // Feedback rail — mounted only when this chapter has feedback
                 // (task 3). A chapter with none used to hold 300px open just to
                 // say so; the prose column gets that width back instead. The
-                // toggle (topbar icon above) and the unresolved-count badge
+                // toggle (`feedback_button`) and the unresolved-count badge
                 // only appear in the same condition, so there's nothing to
                 // "open" when the rail isn't mounted.
                 if !current_chapter_feedback().is_empty() {
@@ -415,11 +550,14 @@ where
                                     {move || format!("{} unresolved", current_chapter_feedback().iter().filter(|f| !f.resolved).count())}
                                 }
                             }
-                            ActionIcon {
-                                variant: "subtle",
-                                size: "xs",
-                                onclick: move || show_feedback_sidebar.set(false),
-                                {render_tabler_icon(__scope, TablerIcon::X, TablerIconStyle::Outline)}
+                            span { class: "feedback-close", data-nofocus: "true",
+                                ActionIcon {
+                                    variant: "subtle",
+                                    size: "xs",
+                                    aria_label: "Close feedback",
+                                    onclick: move || show_feedback(state, pane, false),
+                                    {render_tabler_icon(__scope, TablerIcon::X, TablerIconStyle::Outline)}
+                                }
                             }
                         }
                         div { class: "editor-feedback-list",
@@ -428,83 +566,6 @@ where
                             }
                         }
                     }
-                }
-            }
-
-            // Footer: word count + save state. Moved out of the topbar (task 5)
-            // into a quiet strip that fades with the rest of the chrome —
-            // visible when you look, invisible when you write. The "Saved" /
-            // "Saved on this device" distinction is load-bearing for cut-over
-            // books (`saved_here_only`) and keeps its exact wording and dot.
-            //
-            // It sits in the layout column *after* the content row, not inside
-            // the scroller: placed within `.editor-scroll` it followed the prose
-            // and was pushed below the fold, so the word count and save state
-            // were only reachable by scrolling to the end of the chapter —
-            // strictly worse than the topbar it replaced.
-            if store.binder.with(|b| b.is_some()) {
-                {super::super::binder::render_children(__scope, state, store, pane)}
-            }
-
-            div { class: "editor-footer",
-                div {
-                    class: "editor-word-count",
-                    {move || if crate::local_store::no_text(pane.id) {
-                        String::new()
-                    } else {
-                        let n = editor_word_count.get();
-                        format!("{n} {}", crate::binder_model::word_noun(n))
-                    }}
-                }
-                {super::word_goal::footer(__scope, store, pane)}
-                if pages.get().is_some() {
-                    div { class: "columns-pager",
-                        button {
-                            title: "Earlier columns",
-                            aria-label: "Earlier columns",
-                            disabled: {move || pages.get().is_none_or(|(first, _)| first == 0)},
-                            onclick: move || turn(-1),
-                            "\u{2039}"
-                        }
-                        span {
-                            {move || pages.get().map(|(first, of)| crate::pages::reader_place::folio(first, 2, of)).unwrap_or_default()}
-                        }
-                        button {
-                            title: "Later columns",
-                            aria-label: "Later columns",
-                            disabled: {move || pages.get().is_none_or(|(first, of)| first + 2 >= of)},
-                            onclick: move || turn(1),
-                            "\u{203a}"
-                        }
-                    }
-                }
-                div {
-                    class: {|| format!("save-indicator {}", super::super::surface::shown_status(pane.id, save_status))},
-                    {move || match super::super::surface::shown_status(pane.id, save_status) {
-                        "opening" => super::super::surface::OPENING.to_string(),
-                        "not-stored" => super::super::surface::NOT_STORED.to_string(),
-                        "saving" => "Saving...".to_string(),
-                        // "Saved" has to mean the same thing everywhere. For a
-                        // cut-over book sync is how an edit reaches the server,
-                        // so with sync off, or while the server does not take it,
-                        // this save reached this device and nothing else — say so.
-                        "saved" if saved_here_only() => {
-                            "Saved on this device".to_string()
-                        }
-                        "saved" => "Saved".to_string(),
-                        "error" => "Save failed — retry".to_string(),
-                        // Sync is stalled: rinch cannot project this document onto
-                        // the CRDT (a task list), and in a cut-over book
-                        // sync is the only thing that carries the body. Saying
-                        // "Saved" here is the lie — the text is in this tab and
-                        // nowhere else until the content comes out. See
-                        // `pages::book::stall`.
-                        "unsupported" => "Unsaved — unsupported content".to_string(),
-                        "not-opened" => super::super::stall::NOT_OPENED.to_string(),
-                        "not-read" => super::super::surface::NOT_READ.to_string(),
-                        "unreadable" => crate::unreadable::STATUS.to_string(),
-                        _ => "Unsaved".to_string(),
-                    }}
                 }
             }
         }

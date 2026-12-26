@@ -22,10 +22,9 @@ Status: planning. Date: 2026-07-14. Supersedes the "true-native" path in
 
 Two independent pieces, and they're the *same* pieces native needs:
 
-- **App shell offline** — the service worker (`plotweb-web/sw.js`) precaches the
-  wasm bundle + assets. Already mostly there (it does app-shell + hashed assets;
-  today it deliberately never caches `/api/*`). Once data is local, that's enough
-  to *load* offline.
+- **App shell offline** — the service worker (`plotweb-web/sw.js`) keeps the
+  whole app, one complete build at a time (it never touches `/api/*`; CLAUDE.md,
+  "The app itself, offline").
 - **Data offline** — the real work: data must live **on the client** (OPFS/
   IndexedDB in the browser, filesystem on native), with a sync engine that
   reconciles with the server when online. This is identical to native offline-

@@ -184,10 +184,11 @@ pub fn carry(base: &Project, ours: &Project, fresh: &mut Project) -> Result<(), 
 }
 
 /// Whether everything that changed in `doc` since `before` is this module's keys or new
-/// beta links' defaults ([`super::link_defaults`]), and something did: bookkeeping, not an
+/// beta links' defaults ([`super::link_defaults`]) or a manuscript's spellcheck switch
+/// ([`super::spellcheck`]), and something did: bookkeeping, not an
 /// edit of the project.
 pub fn moved_only_bookkeeping(doc: &mut AutoCommit, before: &[ChangeHash]) -> bool {
-    let is_bookkeeping = |key: &str| is_goal_key(key) || super::link_defaults::is_key(key);
+    let is_bookkeeping = |key: &str| is_goal_key(key) || super::link_defaults::is_key(key) || super::spellcheck::is_key(key);
     let now = doc.get_heads();
     let patches = doc.diff(before, &now);
     !patches.is_empty()

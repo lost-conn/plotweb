@@ -12,7 +12,7 @@
 //! as it does for an open body (first exchange, 1.5s nudge after an edit, 20s poll; the
 //! project document syncs too), and each pane does what the chapter editor's `on_change`
 //! does: dirty flag, "unsaved", the stall check, the 3s autosave debounce that recounts
-//! the words and records them, the "writing" class.
+//! the words and records them.
 //!
 //! - **Web**: `/perf-panes?book=<id>&n=9[&mode=read][&role=remote&panes=7,8]`. The page
 //!   is driven and timed by `e2e/perf/panes.perf.ts` (`npm run test:perf`).
@@ -82,8 +82,7 @@ pub(crate) struct Config {
     pub pass: Option<String>,
     pub width: f32,
     pub height: f32,
-    /// `spell=off`: spellcheck off in every pane whatever the account's switch says (to
-    /// measure what it costs).
+    /// `spell=off`: spellcheck off in every pane (to measure what it costs).
     pub spell: bool,
     /// CSS added after the harness's own, for layout experiments: `css=` (URL-encoded) on
     /// the web, `PLOTWEB_PERF_CSS` on the desktop.
@@ -245,6 +244,7 @@ struct Pane {
     chapter: Signal<Option<Chapter>>,
     doc: Signal<Option<String>>,
     handle: EditorHandle,
+    spell: crate::spell::plugin::Switch,
     dirty: Signal<bool>,
     save_status: Signal<&'static str>,
     words: Signal<u64>,
@@ -379,22 +379,25 @@ pub(crate) fn page(__scope: &mut RenderScope, store: AppStore, cfg: Config) -> N
     let rows = n.div_ceil(3).max(1);
 
     let panes: Vec<Pane> = (0..n)
-        .map(|index| Pane {
-            index,
-            chapter: Signal::new(None),
-            doc: Signal::new(None),
-            handle: super::state::spellchecked_editor(1000 + index as crate::local_store::SurfaceId),
-            dirty: Signal::new(false),
-            save_status: Signal::new("saved"),
-            words: Signal::new(0),
-            timer: Signal::new(None),
-            read_el: Signal::new(None),
+        .map(|index| {
+            let (handle, spell) = super::state::spellchecked_editor(1000 + index as crate::local_store::SurfaceId);
+            Pane {
+                index,
+                chapter: Signal::new(None),
+                doc: Signal::new(None),
+                handle,
+                spell,
+                dirty: Signal::new(false),
+                save_status: Signal::new("saved"),
+                words: Signal::new(0),
+                timer: Signal::new(None),
+                read_el: Signal::new(None),
+            }
         })
         .collect();
     let panes = Rc::new(panes);
     // Which pane holds the live editor in read-view mode (every pane is live otherwise).
     let live = Signal::new(0usize);
-    let writing = Signal::new(false);
     let read_views = cfg.read_views;
 
     // ── What the chapter editor does on every edit, per pane ─────────────────────
@@ -403,9 +406,6 @@ pub(crate) fn page(__scope: &mut RenderScope, store: AppStore, cfg: Config) -> N
         let p = pane.clone();
         pane.handle.on_change(move || {
             schedule_autosave(&p, store, &bid);
-            if store.chrome_fade.get().fades() {
-                writing.set(true);
-            }
         });
         // The page-wide spellcheck effects (`mod.rs`), one per pane here.
         let h = pane.handle.clone();
@@ -418,11 +418,7 @@ pub(crate) fn page(__scope: &mut RenderScope, store: AppStore, cfg: Config) -> N
             let _ = store.user_dictionary.get();
             crate::spell::plugin::user_words_changed(&h);
         });
-        let h = pane.handle.clone();
-        let spell = cfg.spell;
-        __scope.create_effect(move || {
-            crate::spell::plugin::set_enabled(&h, spell && store.spellcheck_enabled.get());
-        });
+        crate::spell::plugin::set_switch(&pane.handle, &pane.spell, cfg.spell);
     }
 
     // ── Sign in, open the book as the book page does, attach every pane ──────────
@@ -499,7 +495,7 @@ pub(crate) fn page(__scope: &mut RenderScope, store: AppStore, cfg: Config) -> N
             style { {extra_css} }
             style { {fonts} }
             div {
-                class: {move || if writing.get() { "p10a-grid book-workspace is-writing" } else { "p10a-grid book-workspace" }},
+                class: "p10a-grid book-workspace",
                 style: {grid_style.clone()},
                 for k in list.clone() {
                     {pane_view(__scope, view_panes[k].clone(), read_views, live, switch_to.clone())}

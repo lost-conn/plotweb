@@ -177,6 +177,13 @@ const DASHBOARD_CSS: &str = r#"
     background: var(--pw-hairline);
 }
 
+.dash-failed {
+    margin-bottom: 20px;
+    padding: 10px 14px;
+    border: 1px solid var(--rinch-color-red-6);
+    border-radius: 4px;
+    font-size: 14px;
+}
 .dash-empty {
     display: flex;
     flex-direction: column;
@@ -302,6 +309,10 @@ fn card_manuscripts(__scope: &mut RenderScope, book: &Book) -> NodeHandle {
         0 => rsx! {
             div { class: "bk-meta-stats bk-meta-empty", "No manuscript yet" }
         },
+        // A list this device kept, which does not count: say nothing rather than zero.
+        1 if book.word_count.is_none() && book.chapter_count.is_none() => rsx! {
+            div { class: "bk-meta-stats" }
+        },
         1 => {
             let stats = format_book_stats(book.word_count, book.chapter_count);
             rsx! { div { class: "bk-meta-stats", {stats} } }
@@ -409,6 +420,54 @@ pub(crate) fn relative_time(updated_at: &str, now_secs: i64) -> String {
     }
 }
 
+/// Fetch the books, then back the list with the local-first `user:` doc: seed it from this
+/// REST list (first open) or load the local doc (which then wins the projection into
+/// `store.books`). See crate::local_user. With no answer from the server the local doc is
+/// shown as it is, and `unknown` says if there is none.
+fn load_books(store: AppStore, unknown: Signal<bool>) {
+    let from_device = move || {
+        let Some(user) = store.current_user.get() else { return };
+        crate::local_user::enter_offline(user.id, store, move |found| {
+            if unknown.is_alive() {
+                unknown.set(!found);
+            }
+        });
+    };
+    if crate::session::unconfirmed() {
+        from_device();
+        return;
+    }
+    api::get::<Vec<Book>>("/api/books", move |books_result| {
+        match books_result {
+            Ok(books) => {
+                if unknown.is_alive() {
+                    unknown.set(false);
+                }
+                // Each book's structure model, kept for a list built offline.
+                for book in &books {
+                    crate::sync::note_model(&book.id, book.model.is_project());
+                }
+                store.books.set(books.clone());
+                if let Some(user) = store.current_user.get() {
+                    // Note saves kept here for this account's books the server has no more
+                    // can never be made: asked about, never taken from this list alone
+                    // (`local_project::sweep_kept_saves_of_missing`).
+                    let ids: Vec<String> = books.iter().map(|b| b.id.clone()).collect();
+                    crate::local_project::sweep_kept_saves_of_missing(&user.id, &ids);
+                    crate::local_user::enter_user(user.id, books, store);
+                }
+            }
+            Err(e) if crate::open_page::may_pass(e.status) && store.books.get().is_empty() => from_device(),
+            Err(e) => log::warn!("the project list: {} {}", e.status, e.message),
+        }
+        api::get::<Vec<SharedBook>>("/api/shared-books", move |shared_result| {
+            if let Ok(shared) = shared_result {
+                store.shared_books.set(shared);
+            }
+        });
+    });
+}
+
 #[component]
 pub fn dashboard_page() -> NodeHandle {
     let store = use_store::<AppStore>();
@@ -434,30 +493,14 @@ pub fn dashboard_page() -> NodeHandle {
         .map(|u| u.username.clone())
         .unwrap_or_default();
 
-    // Fetch books on mount, then back the list with the local-first `user:` doc:
-    // seed it from this REST list (first open) or load the local doc (which then
-    // wins the projection into `store.books`). See crate::local_user.
-    api::get::<Vec<Book>>("/api/books", move |books_result| {
-        if let Ok(books) = books_result {
-            // Each book's structure model, kept for a list built offline.
-            for book in &books {
-                crate::sync::note_model(&book.id, book.model.is_project());
-            }
-            store.books.set(books.clone());
-            if let Some(user) = store.current_user.get() {
-                // Note saves kept here for this account's books the server has no more
-                // can never be made: asked about, never taken from this list alone
-                // (`local_project::sweep_kept_saves_of_missing`).
-                let ids: Vec<String> = books.iter().map(|b| b.id.clone()).collect();
-                crate::local_project::sweep_kept_saves_of_missing(&user.id, &ids);
-                crate::local_user::enter_user(user.id, books, store);
-            }
-        }
-        api::get::<Vec<SharedBook>>("/api/shared-books", move |shared_result| {
-            if let Ok(shared) = shared_result {
-                store.shared_books.set(shared);
-            }
-        });
+    // The projects could not be had from the server, and this device holds no list of them.
+    let unknown = Signal::new(false);
+    // What could not be done, in words, until the next thing is tried.
+    let failed: Signal<Option<String>> = Signal::new(None);
+    // On mount, and again once an account opened without the server is confirmed.
+    __scope.create_effect(move || {
+        store.reached.get();
+        rinch_core::untracked(|| load_books(store, unknown));
     });
 
     // Whether something waits on the Send feedback page: a reply, or (for an inbox
@@ -483,17 +526,25 @@ pub fn dashboard_page() -> NodeHandle {
         }
         let desc = new_desc.get();
         show_modal.set(false);
+        failed.set(None);
+        let named = title.clone();
         let req = CreateBookRequest {
             title,
             description: desc,
         };
         api::post::<_, Book>("/api/books", &req, move |result| {
-            if let Ok(book) = result {
-                // Dual-write: cache the new book in the local `user:` doc beside REST.
-                if let Some(user) = store.current_user.get() {
-                    crate::local_user::add_book(&user.id, &book);
+            match result {
+                Ok(book) => {
+                    // Dual-write: cache the new book in the local `user:` doc beside REST.
+                    if let Some(user) = store.current_user.get() {
+                        crate::local_user::add_book(&user.id, &book);
+                    }
+                    store.books.update(|books| books.insert(0, book));
                 }
-                store.books.update(|books| books.insert(0, book));
+                Err(e) if failed.is_alive() => {
+                    failed.set(Some(e.after(&format!("\u{201c}{named}\u{201d} was not created."))));
+                }
+                Err(_) => {}
             }
         });
     };
@@ -517,17 +568,25 @@ pub fn dashboard_page() -> NodeHandle {
     };
 
     let confirm_delete = move || {
-        let Some((id, _title, _wc)) = delete_target.get() else {
+        let Some((id, title, _wc)) = delete_target.get() else {
             return;
         };
         delete_target.set(None);
+        failed.set(None);
         api::delete_req::<serde_json::Value>(&format!("/api/books/{}", id), move |result| {
-            if result.is_ok() {
-                // Dual-write: drop the cached entry from the local `user:` doc.
-                if let Some(user) = store.current_user.get() {
-                    crate::local_user::remove_book(&user.id, &id);
+            match result {
+                Ok(_) => {
+                    // Dual-write: drop the cached entry from the local `user:` doc.
+                    if let Some(user) = store.current_user.get() {
+                        crate::local_user::remove_book(&user.id, &id);
+                    }
+                    crate::local_book::forget_record(&id);
+                    store.books.update(|books| books.retain(|b| b.id != id));
                 }
-                store.books.update(|books| books.retain(|b| b.id != id));
+                Err(e) if failed.is_alive() => {
+                    failed.set(Some(e.after(&format!("\u{201c}{title}\u{201d} was not deleted."))));
+                }
+                Err(_) => {}
             }
         });
     };
@@ -608,7 +667,20 @@ pub fn dashboard_page() -> NodeHandle {
 
             // Body
             div { class: "dash-body",
-                if store.books.get().is_empty() {
+                if failed.get().is_some() {
+                    div { class: "dash-failed", role: "alert", {move || failed.get().unwrap_or_default()} }
+                }
+                if store.books.get().is_empty() && unknown.get() {
+                    div { class: "dash-empty dash-unknown",
+                        Text { size: "lg", color: "dimmed", "Your projects could not be loaded" }
+                        Space { h: "sm" }
+                        Text { size: "sm", color: "dimmed",
+                            "PlotWeb could not be reached, and this device has no list of them yet. \
+                             They appear here once it can be reached."
+                        }
+                    }
+                }
+                if store.books.get().is_empty() && !unknown.get() {
                     div { class: "dash-empty",
                         Text { size: "lg", color: "dimmed", "No projects yet" }
                         Space { h: "sm" }

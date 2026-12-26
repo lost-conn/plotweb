@@ -25,6 +25,8 @@
 
 use std::collections::BTreeMap;
 
+use plotweb_common::link_limit::{Limit, Place, Reach};
+use plotweb_common::text_preset::{self, Looks};
 use plotweb_common::tree::{self, FlowSection, PageKind, TextEdges};
 use plotweb_common::{
     Chapter, FontSettings, ReaderPage, ReaderPageContent, ReaderPageSection,
@@ -33,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::AppState;
+use crate::beta_limits::Outline;
 use crate::manuscript::{PageRead, PageRules, Part, Scope, Which};
 use crate::routes::export::Printed;
 
@@ -56,12 +59,17 @@ pub struct ReaderBook {
     pub cover_image: Option<String>,
     /// In reading order; `sort_order` is each chapter's position.
     pub chapters: Vec<Chapter>,
-    /// What a reader's chapter limit counts a section as, where that is not its
-    /// `sort_order` (phase P, P5: [`crate::manuscript::Part::limit`], for a section
-    /// of a nested manuscript or one after an excluded chapter). Empty for a flat book
-    /// and for every copy frozen before P5 (all flat).
+    /// Which item of the top level a section is in, excluded items counted, where that is
+    /// not its `sort_order` (phase P, P5: a section of a nested manuscript or one after an
+    /// excluded chapter). Empty for a flat book and for every copy frozen before P5 (all
+    /// flat). All a server from before `places` holds a limit by.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub limits: BTreeMap<String, i64>,
+    /// Every node of the manuscript as a limit reads it, where the rest does not say it
+    /// already ([`ReaderBook::told_places`]): one with excluded nodes, or nested with no
+    /// `structure`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<Place>,
     /// What its pages are composed from: the manuscript's page settings and where each
     /// section sits. `None` when every section is a page of its own: a flat book, and
     /// every copy frozen before there were pages, which stays as its reader knows it.
@@ -72,6 +80,11 @@ pub struct ReaderBook {
     /// before there were downloads.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headings: BTreeMap<String, usize>,
+    /// How the text of each preset its chapters use looks, as the project had it then
+    /// ([`plotweb_common::text_preset`]). Not in copies frozen before there were presets,
+    /// whose texts name none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: Looks,
 }
 
 /// See [`ReaderBook::structure`].
@@ -143,15 +156,16 @@ fn page_content(
                 content: c.content,
             })
             .collect(),
+        places: Default::default(),
     }
 }
 
 impl ReaderBook {
-    /// The pages a reader limited to `max_chapter_index` turns through, each with the
+    /// The pages a reader held to `limit` turns through, each with the
     /// chapters on it. Composed from the sections that reader may open and nothing
     /// else, so nothing about the others can reach them.
-    fn compose(&self, max_chapter_index: Option<i64>) -> Vec<(tree::Page, Vec<&Chapter>)> {
-        let shown = self.accessible(max_chapter_index);
+    fn compose(&self, limit: &Limit) -> Vec<(tree::Page, Vec<&Chapter>)> {
+        let shown = self.accessible(limit);
         let flows: Vec<FlowSection> = shown.iter().map(|c| self.flow(c)).collect();
         tree::compose(&flows, self.page_level())
             .into_iter()
@@ -174,11 +188,11 @@ impl ReaderBook {
         }
     }
 
-    /// What a download by a reader limited to `max_chapter_index` holds: the sections
+    /// What a download by a reader held to `limit` holds: the sections
     /// that reader may open, as an export prints them, and the rules of their pages.
-    pub fn printed(&self, max_chapter_index: Option<i64>) -> (Vec<Printed>, PageRules) {
+    pub fn printed(&self, limit: &Limit) -> (Vec<Printed>, PageRules) {
         let sections = self
-            .accessible(max_chapter_index)
+            .accessible(limit)
             .into_iter()
             .map(|c| {
                 let flow = self.flow(c);
@@ -194,13 +208,18 @@ impl ReaderBook {
         (sections, PageRules { page_level: self.page_level(), show_titles })
     }
 
+    /// The presets of the text a reader held to `limit` may open.
+    pub fn presets(&self, limit: &Limit) -> Looks {
+        text_preset::used(&self.presets, self.accessible(limit).into_iter().map(|c| c.content.as_str()))
+    }
+
     fn page_level(&self) -> usize {
         self.structure.as_ref().map_or(1, |s| s.page_level)
     }
 
-    /// The contents a reader limited to `max_chapter_index` is given.
-    pub fn pages(&self, max_chapter_index: Option<i64>) -> Vec<ReaderPage> {
-        self.compose(max_chapter_index)
+    /// The contents a reader held to `limit` is given.
+    pub fn pages(&self, limit: &Limit) -> Vec<ReaderPage> {
+        self.compose(limit)
             .into_iter()
             .map(|(page, chapters)| ReaderPage {
                 id: chapters[0].id.clone(),
@@ -212,13 +231,13 @@ impl ReaderBook {
             .collect()
     }
 
-    /// The page section `id` is on, for a reader limited to `max_chapter_index`.
-    fn page(&self, id: &str, max_chapter_index: Option<i64>) -> ReaderPageRead {
+    /// The page section `id` is on, for a reader held to `limit`.
+    fn page(&self, id: &str, limit: &Limit) -> ReaderPageRead {
         if !self.chapters.iter().any(|c| c.id == id) {
             return ReaderPageRead::Unknown;
         }
         let found = self
-            .compose(max_chapter_index)
+            .compose(limit)
             .into_iter()
             .find(|(_, chapters)| chapters.iter().any(|c| c.id == id));
         let Some((page, chapters)) = found else {
@@ -235,18 +254,39 @@ impl ReaderBook {
         ))
     }
 
-    /// What a reader's chapter limit counts `chapter` as.
-    pub fn limit_of(&self, chapter: &Chapter) -> i64 {
-        self.limits.get(&chapter.id).copied().unwrap_or(chapter.sort_order)
+    /// Its places as its chapters, `limits` and `structure` tell them.
+    fn told_places(&self) -> Vec<Place> {
+        let place = |c: &Chapter| {
+            let nested = self.structure.as_ref().and_then(|s| s.sections.get(&c.id));
+            Place {
+                id: c.id.clone(),
+                depth: nested.map_or(1, |p| if p.heading == 0 { 0 } else { 1 + p.ancestors.len() }),
+                shown: true,
+                top: self.limits.get(&c.id).copied().unwrap_or(c.sort_order),
+            }
+        };
+        let mut chapters: Vec<&Chapter> = self.chapters.iter().collect();
+        chapters.sort_by_key(|c| c.sort_order);
+        chapters.into_iter().map(place).collect()
     }
 
-    /// The chapters a reader limited to `max_chapter_index` may open, in order.
-    pub fn accessible(&self, max_chapter_index: Option<i64>) -> Vec<&Chapter> {
-        let mut chapters: Vec<&Chapter> = self
-            .chapters
-            .iter()
-            .filter(|c| within(self.limit_of(c), max_chapter_index))
-            .collect();
+    fn reach(&self, limit: &Limit) -> Reach {
+        if self.places.is_empty() { limit.reach(&self.told_places()) } else { limit.reach(&self.places) }
+    }
+
+    /// It as a limit is chosen and told on it.
+    pub fn outline(&self) -> Outline {
+        Outline {
+            places: if self.places.is_empty() { self.told_places() } else { self.places.clone() },
+            titles: self.chapters.iter().map(|c| (c.id.clone(), c.title.clone())).collect(),
+        }
+    }
+
+    /// The chapters a reader held to `limit` may open, in order. Everything a reader is
+    /// shown of a book goes by this, or by [`Reach::allows`] where one section is read.
+    pub fn accessible(&self, limit: &Limit) -> Vec<&Chapter> {
+        let reach = self.reach(limit);
+        let mut chapters: Vec<&Chapter> = self.chapters.iter().filter(|c| reach.allows(&c.id)).collect();
         chapters.sort_by_key(|c| c.sort_order);
         chapters
     }
@@ -428,11 +468,6 @@ pub async fn manuscript_gone(state: &AppState, book_id: &str, manuscript_id: &st
     }
 }
 
-/// Whether a section a reader's limit counts as `limit` is within `max_chapter_index`.
-pub fn within(limit: i64, max_chapter_index: Option<i64>) -> bool {
-    max_chapter_index.is_none_or(|max| limit <= max)
-}
-
 fn frozen_key(link_id: &str) -> String {
     format!("_frozen/beta/{link_id}")
 }
@@ -449,19 +484,29 @@ pub async fn live_book(state: &AppState, book_id: &str, which: Which<'_>) -> Res
     };
     let (parts, rules, own) = (walk.parts, walk.rules, walk.own);
     let structure = ReaderStructure::of(&parts, rules);
+    let tops: BTreeMap<&str, i64> = walk.places.iter().map(|p| (p.id.as_str(), p.top)).collect();
     let limits = parts
         .iter()
-        .filter(|p| p.limit != p.chapter.sort_order)
-        .map(|p| (p.chapter.id.clone(), p.limit))
+        .filter_map(|p| Some((p.chapter.id.clone(), *tops.get(p.chapter.id.as_str())?, p.chapter.sort_order)))
+        .filter(|(_, top, order)| top != order)
+        .map(|(id, top, _)| (id, top))
         .collect();
     let headings = match structure {
         Some(_) => BTreeMap::new(),
         None => parts.iter().filter(|p| p.heading != 1).map(|p| (p.chapter.id.clone(), p.heading)).collect(),
     };
+    let presets = match &walk.view {
+        Some(view) => text_preset::used(&view.presets, parts.iter().map(|p| p.chapter.content.as_str())),
+        None => Looks::new(),
+    };
     let chapters = parts.into_iter().map(|p| p.chapter).collect();
     let mut book = live_book_with(state, book_id, chapters, limits, structure).await;
     if let Some(book) = book.as_mut() {
+        if book.told_places() != walk.places {
+            book.places = walk.places;
+        }
         book.headings = headings;
+        book.presets = presets;
     }
     if let (Some(book), Some((title, fonts))) = (book.as_mut(), own) {
         book.title = title;
@@ -504,8 +549,10 @@ async fn live_book_with(
         cover_image,
         chapters,
         limits,
+        places: Vec::new(),
         structure,
         headings: BTreeMap::new(),
+        presets: Looks::new(),
     })
 }
 
@@ -539,8 +586,10 @@ pub async fn book_at_commit(state: &AppState, book_id: &str, commit: &str) -> Op
         cover_image: book.cover_image,
         chapters,
         limits: BTreeMap::new(),
+        places: Vec::new(),
         structure: None,
         headings: BTreeMap::new(),
+        presets: Looks::new(),
     })
 }
 
@@ -566,6 +615,8 @@ pub(crate) static LINK_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::cons
 pub(crate) struct Frozen {
     bytes: Vec<u8>,
     pub marker: String,
+    /// What a link pinned to it can stop at.
+    pub outline: Outline,
 }
 
 /// Render `book` as a frozen copy. Its marker is the copy's SHA-256 (40 hex characters),
@@ -579,7 +630,7 @@ fn freeze(mut book: ReaderBook, keep_commit: Option<&str>) -> Result<Frozen, Str
         Some(commit) => commit.to_string(),
         None => hex::encode(Sha256::digest(&bytes))[..40].to_string(),
     };
-    Ok(Frozen { bytes, marker })
+    Ok(Frozen { bytes, marker, outline: book.outline() })
 }
 
 /// Store a rendered copy as `link_id`'s. The write is atomic: when it fails, any copy
@@ -619,16 +670,21 @@ pub async fn write_frozen(
     Ok(marker)
 }
 
-/// Drop a link's frozen copy (unpinned or deleted). Best-effort: a leftover copy is
-/// only unreachable bytes.
-pub async fn delete_frozen(state: &AppState, link_id: &str) {
+/// Drop a link's frozen copy, if it has one.
+pub(crate) async fn drop_frozen(state: &AppState, link_id: &str) -> Result<(), String> {
     let crdt_dir = state.crdt_dir.clone();
     let key = frozen_key(link_id);
-    let id = link_id.to_string();
-    match tokio::task::spawn_blocking(move || crate::sync::store_delete(&crdt_dir, &key)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("[beta] {id}: could not drop the frozen copy: {e}"),
-        Err(e) => eprintln!("[beta] {id}: could not drop the frozen copy: {e}"),
+    tokio::task::spawn_blocking(move || crate::sync::store_delete(&crdt_dir, &key))
+        .await
+        .map_err(|e| format!("worker: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+/// [`drop_frozen`] for a link that no longer reads it (unpinned, or never made).
+/// Best-effort: a leftover copy is only unreachable bytes.
+pub async fn delete_frozen(state: &AppState, link_id: &str) {
+    if let Err(e) = drop_frozen(state, link_id).await {
+        eprintln!("[beta] {link_id}: could not drop the frozen copy: {e}");
     }
 }
 
@@ -654,22 +710,6 @@ pub(crate) async fn prepare_pin(
     }
 }
 
-/// Pin a new link (`spec` as in [`prepare_pin`]): store its copy and return the
-/// `pinned_commit` value. An existing link's pin has an order to keep
-/// (`routes::beta::update_link`).
-pub async fn pin(
-    state: &AppState,
-    book_id: &str,
-    link_id: &str,
-    which: Which<'_>,
-    spec: &str,
-) -> Result<String, String> {
-    let frozen = prepare_pin(state, book_id, which, spec).await?;
-    let marker = frozen.marker.clone();
-    store_frozen(state, link_id, frozen).await?;
-    Ok(marker)
-}
-
 /// What the reader behind a link is shown: the frozen copy for a pinned link (git at
 /// the pinned commit until [`run_boot`] has converted it), the live book otherwise.
 pub async fn reader_book(
@@ -688,27 +728,49 @@ pub async fn reader_book(
     }
 }
 
+/// What `link` reads as its limit is chosen and told on it: its frozen copy while it is
+/// pinned, else its manuscript as it is now. `None` when there is none to tell it on (a
+/// live link whose manuscript is in the trash).
+pub async fn link_outline(state: &AppState, link: &crate::rhype::RhypeObject) -> Result<Option<Outline>, String> {
+    let book_id = link.str("book_id").unwrap_or_default();
+    let pinned = link.str("pinned_commit").filter(|p| !p.is_empty());
+    if let Some(commit) = pinned {
+        let copy = match read_frozen(state, link.str("uuid").unwrap_or_default()).await {
+            Some(book) => Some(book),
+            None => book_at_commit(state, book_id, commit).await,
+        };
+        return Ok(copy.map(|book| book.outline()));
+    }
+    live_outline(state, book_id, link.str("manuscript_id").unwrap_or_default()).await
+}
+
+/// The outline a live link with `manuscript_id` stored reads.
+pub async fn live_outline(state: &AppState, book_id: &str, manuscript_id: &str) -> Result<Option<Outline>, String> {
+    match link_root(state, book_id, manuscript_id, false).await {
+        LinkRoot::Reads(root) => crate::manuscript::outline(state, book_id, link_manuscript(&root)).await,
+        LinkRoot::Paused => Ok(None),
+    }
+}
+
 /// One chapter as the reader behind a link sees it, without reading every body for a
-/// live link, with what a reader's chapter limit counts it as ([`within`]).
+/// live link, and whether it is within `limit`.
 pub async fn reader_chapter(
     state: &AppState,
     book_id: &str,
     link_id: &str,
     pinned: Option<&str>,
     which: Which<'_>,
+    limit: &Limit,
     chapter_id: &str,
-) -> Result<Option<(Chapter, i64)>, String> {
+) -> Result<Option<(Chapter, bool)>, String> {
     if pinned.is_none_or(|p| p.is_empty()) {
         // Its place (`sort_order`) is its place in the manuscript's reading order, as
-        // in the live book; its limit, its top-level node's place in the chapter list.
-        // Only a section of the link's own manuscript is found (§2.5).
-        return Ok(crate::manuscript::part(state, book_id, Scope::In(which), chapter_id)
-            .await?
-            .map(|p| (p.chapter, p.limit)));
+        // in the live book. Only a section of the link's own manuscript is found (§2.5).
+        return crate::manuscript::chapter_within(state, book_id, which, chapter_id, limit).await;
     }
     Ok(reader_book(state, book_id, link_id, pinned, which).await?.and_then(|b| {
-        let limit = b.chapters.iter().find(|c| c.id == chapter_id).map(|c| b.limit_of(c))?;
-        b.chapters.into_iter().find(|c| c.id == chapter_id).map(|c| (c, limit))
+        let allowed = b.reach(limit).allows(chapter_id);
+        b.chapters.into_iter().find(|c| c.id == chapter_id).map(|c| (c, allowed))
     }))
 }
 
@@ -720,16 +782,16 @@ pub async fn reader_page(
     link_id: &str,
     pinned: Option<&str>,
     which: Which<'_>,
-    max_chapter_index: Option<i64>,
+    limit: &Limit,
     section_id: &str,
 ) -> Result<ReaderPageRead, String> {
     if pinned.is_some_and(|p| !p.is_empty()) {
         return Ok(match reader_book(state, book_id, link_id, pinned, which).await? {
-            Some(book) => book.page(section_id, max_chapter_index),
+            Some(book) => book.page(section_id, limit),
             None => ReaderPageRead::Unknown,
         });
     }
-    live_page(state, book_id, Scope::In(which), max_chapter_index, section_id).await
+    live_page(state, book_id, Scope::In(which), limit, section_id).await
 }
 
 /// [`reader_page`] of the book as it is now: a live link's (its manuscript), and the
@@ -738,11 +800,10 @@ pub async fn live_page(
     state: &AppState,
     book_id: &str,
     scope: Scope<'_>,
-    max_chapter_index: Option<i64>,
+    limit: &Limit,
     section_id: &str,
 ) -> Result<ReaderPageRead, String> {
-    let readable = |limit| within(limit, max_chapter_index);
-    Ok(match crate::manuscript::page(state, book_id, scope, section_id, readable).await? {
+    Ok(match crate::manuscript::page(state, book_id, scope, section_id, limit).await? {
         PageRead::Unknown => ReaderPageRead::Unknown,
         PageRead::Closed => ReaderPageRead::Closed,
         PageRead::NoManuscript => ReaderPageRead::NoManuscript,
@@ -809,8 +870,10 @@ pub async fn convert_git_pins(state: &AppState) -> ConvertSummary {
     summary
 }
 
-/// The boot hook: convert pre-F4 pins in the background and log the result.
+/// The boot hook, in the background: finish the link deletions an earlier run began, then
+/// convert pre-F4 pins and log the result.
 pub async fn run_boot(state: AppState) {
+    crate::beta_delete::finish(&state).await;
     let s = convert_git_pins(&state).await;
     println!(
         "[beta] {} pinned link(s): {} frozen now, {} already frozen, {} failed",

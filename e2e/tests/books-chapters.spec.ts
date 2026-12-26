@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { addChapter, createBook, openChapter, registerNewUser, returnChrome, typeInEditor } from "./helpers";
+import { addChapter, createBook, openChapter, registerNewUser, typeInEditor } from "./helpers";
 
 test("create a book and see it on the dashboard", async ({ page }) => {
   await registerNewUser(page);
@@ -41,11 +41,6 @@ test("leaving the editor immediately after typing does not lose the edit", async
 
   // Immediately leave the editor pane (no debounce wait) via Typography
   // (its button is in the project's title row), which must flush the pending save.
-  //
-  // It lives inside `.book-sidebar`, which the chrome-collapse
-  // (Stage: chrome fade-away) hides at zero width while `is-writing` — bring
-  // it back first, exactly as an author moving the mouse to the sidebar would.
-  await returnChrome(page);
   await page.locator("#tool-typography").click();
   // Come back to the chapter.
   await openChapter(page, "Chapter One");
