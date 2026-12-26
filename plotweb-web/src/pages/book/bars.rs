@@ -77,7 +77,8 @@ fn in_use(state: BookState, store: AppStore, (bar, pane): Place) -> bool {
         }
         // The scene card's pickers, and its sheet.
         Bar::Header => state.pane(pane).is_some_and(|p| scene_card::in_use(state.at(p), store)),
-        Bar::Toolbar => false,
+        // The list of text presets.
+        Bar::Toolbar => state.pane(pane).is_some_and(|p| p.tools.preset_menu.is_open()),
     }
 }
 

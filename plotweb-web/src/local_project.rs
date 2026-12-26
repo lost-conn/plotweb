@@ -875,6 +875,24 @@ pub(crate) fn change_statuses(
     .is_some()
 }
 
+/// Edit the project's text presets (`plotweb_crdt::project::presets`, one native change,
+/// synced as `project:`). A refusal is the caller's to show, beside the list; `Err(None)` was
+/// said already.
+pub(crate) fn edit_presets<T>(
+    book_id: &str,
+    op: impl FnOnce(&mut Project) -> Result<T, NativeError>,
+) -> Result<T, Option<String>> {
+    let mut refused = None;
+    let made = edit(book_id, |p| {
+        op(p).inspect_err(|e| {
+            if let NativeError::Refused(why) = e {
+                refused = Some(crate::preset_model::refusal_text(why));
+            }
+        })
+    });
+    made.ok_or(refused)
+}
+
 /// Set manuscript `root`'s word count goal, or with nothing in it remove it (one native
 /// change, synced as `project:`). Counting starts, or stops, with it.
 pub(crate) fn set_word_goal(book_id: &str, root: &str, goal: &plotweb_common::word_goal::WordGoal) -> bool {

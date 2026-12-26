@@ -119,6 +119,9 @@ pub(super) struct PaneTools {
     /// The manuscript page's half in front where it is drawn as tabs; `None` until this
     /// pane has shown the page ([`BookState::ms_half`] then says).
     pub ms_half: Signal<Option<super::panes::ms_halves::Half>>,
+    /// The Typography page's text presets, as they are worked on, and the toolbar's list.
+    pub presets: super::panes::text_presets::PresetEdits,
+    pub preset_menu: super::preset_menu::PresetMenu,
 }
 
 impl PaneTools {
@@ -151,6 +154,8 @@ impl PaneTools {
             status_error: Signal::new(None),
             status_pending: Signal::new(None),
             ms_half: Signal::new(None),
+            presets: super::panes::text_presets::PresetEdits::new(),
+            preset_menu: super::preset_menu::PresetMenu::new(),
         }
     }
 }
