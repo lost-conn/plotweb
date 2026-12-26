@@ -76,18 +76,20 @@ export async function pieces(page: Page): Promise<string[]> {
   );
 }
 
-/** Select (words on the open screen) from the first `from` to the end of the first `to` and let go of the mouse. */
-export async function select(page: Page, from: string, to = from) {
+/** Select (words on the open screen) from the first `from` (or the `nth`) to the end of the first `to` and let go of the mouse. */
+export async function select(page: Page, from: string, to = from, nth = 0) {
   await page.evaluate(
-    async ([from, to]) => {
+    async ([from, to, nth]) => {
       const root = document.querySelector("#reader-content")!;
       // A page turn slides: the box is placed by where the words are.
       await Promise.all(root.getAnimations().map((a) => a.finished));
       const find = (text: string) => {
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let left = nth;
         for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-          const at = (n.textContent ?? "").indexOf(text);
-          if (at >= 0) return { node: n, at };
+          for (let at = -1; (at = (n.textContent ?? "").indexOf(text, at + 1)) >= 0; ) {
+            if (left-- === 0) return { node: n, at };
+          }
         }
         throw new Error(`not in the page: ${text}`);
       };
@@ -101,7 +103,7 @@ export async function select(page: Page, from: string, to = from) {
       sel.addRange(range);
       end.node.parentElement!.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
     },
-    [from, to],
+    [from, to, nth] as const,
   );
 }
 

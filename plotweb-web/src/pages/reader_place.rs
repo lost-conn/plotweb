@@ -11,7 +11,7 @@
 //! Pure code, host-tested; `pages/reader.rs` measures and draws.
 
 use plotweb_common::tree::{Opening, PageKind};
-use plotweb_common::{BetaReaderView, Chapter, ReaderPage, ReaderPageContent, ReaderPageSection};
+use plotweb_common::{BetaReaderView, ReaderChapter, ReaderPage, ReaderPageContent, ReaderPageSection};
 
 /// The pages of `view`: the server's, or a page a chapter when it sent none (a flat
 /// book, a copy pinned before pages existed, an older server).
@@ -36,7 +36,7 @@ pub fn page_holding<'a>(pages: &'a [ReaderPage], id: &str) -> Option<&'a ReaderP
 }
 
 /// A chapter served on its own, as the page it makes.
-pub fn single(chapter: Chapter) -> ReaderPageContent {
+pub fn single(ReaderChapter { chapter, places }: ReaderChapter) -> ReaderPageContent {
     ReaderPageContent {
         id: chapter.id.clone(),
         title: chapter.title,
@@ -48,6 +48,7 @@ pub fn single(chapter: Chapter) -> ReaderPageContent {
             level: 0,
             content: chapter.content,
         }],
+        places,
     }
 }
 
@@ -235,6 +236,7 @@ mod tests {
                     content: text.to_string(),
                 })
                 .collect(),
+            places: Default::default(),
         }
     }
 

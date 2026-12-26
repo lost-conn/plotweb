@@ -778,6 +778,7 @@ pub(super) fn install(state: BookState, store: AppStore, pane: PaneState) {
 
 fn hooks(state: BookState, store: AppStore, pane: PaneState) {
     super::recount::install(state, store, pane);
+    super::passages::install(state, pane);
     // Ctrl+B is Bold in the text and the binder elsewhere. The desktop's app-wide key
     // listener is asked before the editor's own keys and cannot see what has the keyboard;
     // this is asked before it, and only while this editor has it.

@@ -460,6 +460,13 @@ pub fn doc_heads(crdt_dir: &Path, doc_id: &str) -> Result<Option<Vec<String>>, S
     Ok(read_manifest(&store, doc_id)?.map(|m| m.heads))
 }
 
+/// What a document's manifest says of it. As [`doc_heads`], nothing else is read.
+pub fn doc_manifest(crdt_dir: &Path, doc_id: &str) -> Result<Option<DocManifest>, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    read_manifest(&store, doc_id)
+}
+
 /// Every manifest write in this process, counted per document (phase P, P7c review): the
 /// binder guard's cache key (`binder::Binder`), so asking whether a book is a binder book
 /// never opens the store while its project has not moved, and what `text_marks` knows of a
@@ -972,7 +979,8 @@ fn stamp_owned(store: &FsStore, doc_id: &str, manifest: Option<&DocManifest>) ->
     put_manifest(store, doc_id, &encoded).map_err(|e| SyncError::Store(e.to_string()))
 }
 
-/// A device is about to be given `doc_id` whole, as it is: from here on it is the history
+/// A device is about to be given `doc_id` whole, as it is, or something kept elsewhere
+/// points into it (`crate::beta_anchors`): from here on it is the history
 /// every device joins ([`stamp_owned`]). The caller holds the document's lock.
 pub fn claim_as_is(crdt_dir: &Path, doc_id: &str) -> Result<(), SyncError> {
     let store = FsStore::open(PathBuf::from(crdt_dir))

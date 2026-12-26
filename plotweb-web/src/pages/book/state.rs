@@ -96,6 +96,8 @@ pub(super) struct PaneTools {
     pub history_of: Signal<Option<String>>,
     pub open_slot: Signal<&'static str>,
     pub show_feedback_sidebar: Signal<bool>,
+    /// The comments on the open scene whose passage is not as it was ([`super::passages`]).
+    pub changed_passages: Signal<std::collections::BTreeSet<String>>,
     pub sigil_active: Signal<Option<super::sigils::ActiveSigil>>,
     pub sigil_caret: Signal<Option<crate::pages::editor_utils::CaretAnchor>>,
     pub sigil_rows: Signal<Vec<super::sigils::Completion>>,
@@ -129,6 +131,7 @@ impl PaneTools {
             history_of: Signal::new(None),
             open_slot: Signal::new(""),
             show_feedback_sidebar: Signal::new(false),
+            changed_passages: Signal::new(Default::default()),
             sigil_active: Signal::new(None),
             sigil_caret: Signal::new(None),
             sigil_rows: Signal::new(Vec::new()),
@@ -324,8 +327,8 @@ pub(super) struct BookState {
     /// submitting reads state, not the DOM (the DOM read no-oped on native).
     pub reply_drafts: Signal<HashMap<String, String>>,
 
-    /// Pending feedback scroll target: (selected_text, context_block)
-    pub pending_feedback_scroll: Signal<Option<(String, String)>>,
+    /// The passage to show once the scene it is in is open.
+    pub pending_feedback_scroll: Signal<Option<super::passages::Passage>>,
 
     /// The link being edited, and its sheet.
     pub editing_beta_link: Signal<Option<BetaReaderLink>>,

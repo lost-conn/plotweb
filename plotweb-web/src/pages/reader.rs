@@ -3,9 +3,10 @@ use rinch::prelude::*;
 use rinch_core::use_store;
 use rinch_core::Signal;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
+use plotweb_common::feedback_place::{TextSpot, VisibleText, visible};
 use plotweb_common::{
     BetaBookmark, BetaChapterSummary, BetaReaderView, Book, Chapter,
-    CreateBetaFeedbackRequest, CreateBookmarkRequest, ReaderPage,
+    CreateBetaFeedbackRequest, CreateBookmarkRequest, FeedbackPlaces, ReaderChapter, ReaderPage,
     ReaderPageContent, UpdateReadingProgressRequest, text_preset, tree::PageKind,
 };
 
@@ -242,6 +243,21 @@ const READER_CSS: &str = r#"
     cursor: pointer;
     padding: 0;
     transition: background var(--pw-dur-fast) var(--pw-ease);
+}
+
+/* Where words were that are gone. It takes no room, so the page is cut as without it. */
+.reader-content mark.rd-mark-spot {
+    border-left: 2px solid var(--rinch-color-teal-8);
+    margin-right: -2px;
+    background: none;
+    position: relative;
+}
+
+/* Room for a finger. */
+.reader-content mark.rd-mark-spot::after {
+    content: "";
+    position: absolute;
+    inset: 0 -8px;
 }
 
 .reader-content mark.rd-mark:hover {
@@ -1096,13 +1112,28 @@ fn selection_in_section(
     None
 }
 
+/// Where in its section `range` is. `None` when it cannot be said: the comment then goes
+/// without it.
+fn spot_of(section: &web_sys::Element, range: &web_sys::Range) -> Option<TextSpot> {
+    let before = section.owner_document()?.create_range().ok()?;
+    before.select_node_contents(section).ok()?;
+    before.set_end(&range.start_container().ok()?, range.start_offset().ok()?).ok()?;
+    let count = |range: &web_sys::Range| visible(&String::from(range.to_string())).chars().count();
+    let start = count(&before);
+    Some(TextSpot {
+        start,
+        end: start + count(range),
+        within: VisibleText::of(section.text_content()?).fingerprint().to_string(),
+    })
+}
+
 // ── Inline feedback marks ───────────────────────────────────────────────────
 //
 // Existing feedback surfaces as a `.rd-mark` underline in the prose rather
 // than a card in a permanent rail. After a page's HTML is
 // injected, `feedback_marks::apply` walks each section's text nodes once
-// per feedback item left on that section, finds `selected_text` (disambiguated by `context_block`
-// when it recurs), and wraps the match in a `<mark class="rd-mark">` wired to
+// per feedback item left on that section, finds its passage (`quote_match::find_passage`),
+// and wraps it in a `<mark class="rd-mark">` wired to
 // `on_mark_click`. This is a leaner cousin of `scroll_to_text_in_editor`
 // (`pages/book/panes/editor.rs`): that function scrolls to *one* target and
 // flashes it; this one permanently wraps every feedback item's quote (one
@@ -1112,7 +1143,8 @@ fn selection_in_section(
 // Web-only: there is no DOM to walk on native.
 #[cfg(target_arch = "wasm32")]
 mod feedback_marks {
-    use crate::pages::quote_match::{byte_offset_to_node, find_quote, utf8_byte_to_utf16};
+    use crate::pages::quote_match::{byte_offset_to_node, find_passage, utf8_byte_to_utf16};
+    use plotweb_common::feedback_place::VisibleText;
     use wasm_bindgen::JsCast;
 
     /// Recursively collect text nodes under `node`, inserting a space at
@@ -1170,6 +1202,9 @@ mod feedback_marks {
         else {
             return;
         };
+        if start == end {
+            return mark_spot(doc, &text_nodes[start_idx], start_off, feedback_id, on_click);
+        }
         for idx in start_idx..=end_idx {
             if idx >= text_nodes.len() {
                 break;
@@ -1195,24 +1230,50 @@ mod feedback_marks {
                 None
             };
 
-            if let Some(target) = target_node {
-                if let Ok(mark) = doc.create_element("mark") {
-                    mark.set_class_name("rd-mark");
-                    mark.set_attribute("data-feedback-id", feedback_id).ok();
-                    if let Some(parent) = target.parent_node() {
-                        parent.insert_before(&mark, Some(&target)).ok();
-                        mark.append_child(&target).ok();
-                        let id = feedback_id.to_string();
-                        let closure = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::MouseEvent| {
-                            event.stop_propagation();
-                            on_click(id.clone());
-                        }) as Box<dyn FnMut(_)>);
-                        mark.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref()).ok();
-                        closure.forget();
-                    }
-                }
+            if let Some(target) = target_node
+                && let Some(parent) = target.parent_node()
+                && let Some(mark) = new_mark(doc, "rd-mark", feedback_id, on_click)
+            {
+                parent.insert_before(&mark, Some(&target)).ok();
+                mark.append_child(&target).ok();
             }
         }
+    }
+
+    /// A mark with nothing in it, where words were that are gone: `at` bytes into `node`.
+    fn mark_spot(
+        doc: &web_sys::Document,
+        node: &web_sys::Node,
+        at: usize,
+        feedback_id: &str,
+        on_click: impl Fn(String) + 'static + Copy,
+    ) {
+        let text = node.text_content().unwrap_or_default();
+        let rest = node.dyn_ref::<web_sys::Text>().and_then(|t| t.split_text(utf8_byte_to_utf16(&text, at)).ok());
+        if let (Some(rest), Some(mark)) = (rest, new_mark(doc, "rd-mark rd-mark-spot", feedback_id, on_click))
+            && let Some(parent) = rest.parent_node()
+        {
+            parent.insert_before(&mark, Some(&rest)).ok();
+        }
+    }
+
+    fn new_mark(
+        doc: &web_sys::Document,
+        class: &str,
+        feedback_id: &str,
+        on_click: impl Fn(String) + 'static + Copy,
+    ) -> Option<web_sys::Element> {
+        let mark = doc.create_element("mark").ok()?;
+        mark.set_class_name(class);
+        mark.set_attribute("data-feedback-id", feedback_id).ok();
+        let id = feedback_id.to_string();
+        let closure = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::MouseEvent| {
+            event.stop_propagation();
+            on_click(id.clone());
+        }) as Box<dyn FnMut(_)>);
+        mark.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref()).ok();
+        closure.forget();
+        Some(mark)
     }
 
     /// This comment's marks in `root`, in reading order.
@@ -1245,9 +1306,12 @@ mod feedback_marks {
     pub fn apply(
         root: &web_sys::Element,
         feedback: &[plotweb_common::BetaFeedback],
+        places: &plotweb_common::FeedbackPlaces,
         on_click: impl Fn(String) + 'static + Copy,
     ) {
         let Some(doc) = crate::platform::window().and_then(|w| w.document()) else { return };
+        // The same however it is marked: a mark adds and takes no text.
+        let mut text: Option<VisibleText> = None;
 
         for fb in feedback {
             // Marked by an earlier pass (this runs again when another comment arrives).
@@ -1262,12 +1326,13 @@ mod feedback_marks {
             let mut node_offsets = Vec::new();
             collect_text_nodes(&root.clone().into(), &mut text_nodes, &mut full_text, &mut node_offsets);
 
-            // A quote that no longer appears (the author edited the prose) is not marked.
-            let Some((start, end)) = find_quote(&full_text, &fb.selected_text, &fb.context_block) else {
+            let text = text.get_or_insert_with(|| VisibleText::of(full_text));
+            // One that is nowhere (the author edited the prose) is not marked.
+            let Some(found) = find_passage(text, &fb.selected_text, &fb.context_block, places.get(&fb.id)) else {
                 continue;
             };
 
-            wrap_range(&doc, &text_nodes, &node_offsets, start, end, &fb.id, on_click);
+            wrap_range(&doc, &text_nodes, &node_offsets, found.start, found.end, &fb.id, on_click);
         }
     }
 }
@@ -1501,6 +1566,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     // (it returns the box's final top, above or below).
     let tooltip_visible: Signal<bool> = Signal::new(false);
     let tooltip_selected_text: Signal<String> = Signal::new(String::new());
+    // And where in its section it is.
+    let tooltip_spot: Signal<Option<TextSpot>> = Signal::new(None);
     // The section the selection is in, which is what the comment is left on.
     let tooltip_section: Signal<Option<String>> = Signal::new(None);
     let tooltip_context: Signal<String> = Signal::new(String::new());
@@ -1522,18 +1589,29 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     let said: Signal<Option<String>> = Signal::new(None);
     // The page with everything they left covers the text while the address is its.
     let everything_open = Memo::new(move || matches!(store.current_route.get(), Route::ReaderFeedback(_)));
+    // Where the passages of the comments on the open page are in it: as the server said when
+    // it sent the page, and of those left since, where they were selected.
+    let places: Signal<FeedbackPlaces> = Signal::new(FeedbackPlaces::new());
+    // What was left while this reader is open. The server's list, and the socket, can name a
+    // comment before the request that made it is answered.
+    let left_now: Signal<Vec<CreateBetaFeedbackRequest>> = Signal::new(Vec::new());
     // The open page's sections with their words, and the comments left on them.
     let page_words = Memo::new(move || {
         current_chapter.with(|open| {
-            open.iter()
+            let words: std::rc::Rc<[_]> = open
+                .iter()
                 .filter(|_| !is_preview)
                 .flat_map(|p| &p.sections)
-                .map(|s| (s.id.clone(), reader_feedback::words(&editor_utils::content_to_display_html(&s.content))))
-                .collect::<Vec<_>>()
+                .map(|s| {
+                    let words = reader_feedback::words(&editor_utils::content_to_display_html(&s.content));
+                    (s.id.clone(), VisibleText::of(words))
+                })
+                .collect();
+            words
         })
     });
     let left_here = Memo::new(move || {
-        notes.all.with(|all| reader_feedback::on_page(all, &page_words.get()))
+        notes.all.with(|all| places.with(|places| reader_feedback::on_page(all, &page_words.get(), places)))
     });
 
     // ── Auto last-page: persist reading position, debounced (beta only) ──────
@@ -1581,10 +1659,28 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             // `try_get`: the feedback socket can outlive the page.
             let (Some(Some(open)), Some(root)) = (current_chapter.try_get(), reader_content_el()) else { return };
             let all = notes.all.get();
+            let mut known = places.get();
+            for fb in all.iter().filter(|fb| !known.contains_key(&fb.id)).collect::<Vec<_>>() {
+                let here = left_now.with(|left| {
+                    let same = |r: &&CreateBetaFeedbackRequest| {
+                        r.chapter_id == fb.chapter_id && r.selected_text == fb.selected_text && r.comment == fb.comment
+                    };
+                    // Said of two of the same words: each has its own.
+                    let taken = |r: &&CreateBetaFeedbackRequest| known.values().any(|p| Some(&p.spot) == r.spot.as_ref());
+                    let same = || left.iter().filter(same);
+                    same().find(|r| !taken(r)).or(same().next()).and_then(|r| r.spot.clone())
+                });
+                if let Some(spot) = here {
+                    known.insert(fb.id.clone(), plotweb_common::feedback_place::FeedbackPlace { spot, changed: false, leads: false });
+                }
+            }
+            if known != places.get() {
+                places.set(known.clone());
+            }
             for (section, el) in open.sections.iter().zip(section_els(&root)) {
                 let here: Vec<_> =
                     all.iter().filter(|f| f.chapter_id == section.id).cloned().collect();
-                feedback_marks::apply(&el, &here, move |id| pressed.set(Some(id)));
+                feedback_marks::apply(&el, &here, &known, move |id| pressed.set(Some(id)));
             }
         }
     };
@@ -1620,10 +1716,10 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 return false;
             };
             let Some(section) = open.sections.iter().position(|s| s.id == fb.chapter_id) else { return false };
-            let Some((block, y)) = crate::pages::reader_pager::quote_place(&el, section, &fb.selected_text, &fb.context_block)
-            else {
-                return false;
-            };
+            let found = crate::pages::reader_pager::passage_place(&el, section, |text| {
+                places.with(|places| crate::pages::quote_match::find_passage(text, &fb.selected_text, &fb.context_block, places.get(id)))
+            });
+            let Some((block, y)) = found else { return false };
             let screen = crate::pages::reader_pager::page_at(&page_ranges.get(), y);
             let first = reader_place::spread_of(screen, columns.get());
             show_screen(first);
@@ -1779,6 +1875,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             let html = reader_place::page_html(&open, |content| {
                 editor_utils::content_to_show(content)
             });
+            places.set(open.places.clone());
             current_chapter.set(Some(open));
             // `current_chapter.set` above queues the render of the branch that
             // owns `#reader-content`: in current rinch a callback
@@ -1833,7 +1930,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                     Err(e) => failed(e),
                 });
             } else {
-                api::get::<Chapter>(&format!("{base}/chapters/{cid}"), move |result| match result {
+                api::get::<ReaderChapter>(&format!("{base}/chapters/{cid}"), move |result| match result {
                     Ok(chapter) => show(reader_place::single(chapter)),
                     Err(e) => failed(e),
                 });
@@ -2074,7 +2171,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         let section = found.as_ref().and_then(|(i, ..)| {
             current_chapter.get().and_then(|open| open.sections.get(*i).map(|s| s.id.clone()))
         });
-        let (Some((_, range, clipped)), Some(section)) = (found, section) else {
+        let (Some((i, range, clipped)), Some(section)) = (found, section) else {
             tooltip_visible.set(false);
             return;
         };
@@ -2112,6 +2209,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         if tooltip_sending.get() {
             return;
         }
+        tooltip_spot.set(reader_content_el().and_then(|root| spot_of(section_els(&root).get(i)?, &range)));
         tooltip_section.set(Some(section));
         tooltip_selected_text.set(text);
         tooltip_context.set(context);
@@ -2384,7 +2482,9 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             selected_text,
             context_block,
             comment,
+            spot: tooltip_spot.get(),
         };
+        left_now.update(|left| left.push(req.clone()));
         rinch_core::reactive::unowned(|| {
             api::post::<_, serde_json::Value>(&format!("/api/beta/{}/feedback", tok), &req, move |result| {
                 // The page may have been left meanwhile.
@@ -2795,7 +2895,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
 fn feedback_toggle(
     __scope: &mut RenderScope,
     notes: Notes,
-    here: Memo<Vec<(String, bool)>>,
+    here: Memo<Vec<(String, reader_feedback::Place)>>,
     current_chapter: Signal<Option<ReaderPageContent>>,
     toggle: impl Fn() + Copy + 'static,
 ) -> NodeHandle {

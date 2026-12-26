@@ -49,6 +49,7 @@
 
 pub mod body;
 pub mod book;
+pub mod feedback_anchor;
 pub mod note_edit;
 /// Phase P: the `project:` document and the legacy adapter. Served by the server for
 /// books flagged with `PLOTWEB_PROJECTS_BOOKS` (P2).

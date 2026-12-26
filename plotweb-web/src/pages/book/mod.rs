@@ -45,6 +45,7 @@ mod modals;
 mod ms_filter;
 mod open_ms;
 mod panes_store;
+mod passages;
 pub(crate) use open_ms::query as manuscript_query;
 pub(crate) mod notes_filter;
 mod panes;

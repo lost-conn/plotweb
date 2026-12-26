@@ -8,6 +8,7 @@ use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use plotweb_common::{BetaFeedback, Chapter};
 
 use super::panes::editor::scroll_to_text_in_editor;
+use super::passages::Passage;
 use super::state::PaneState;
 use crate::pages::reply_field::reply_field;
 
@@ -16,7 +17,7 @@ pub(super) fn editor_feedback_item<AR, RF, DF, ARO, RFO, DFO>(
     __scope: &mut RenderScope,
     pane: PaneState,
     fb: BetaFeedback,
-    scroll_target: Signal<Option<(String, String)>>,
+    scroll_target: Signal<Option<Passage>>,
     reply_drafts: Signal<HashMap<String, String>>,
     author_reply: AR,
     resolve_feedback: RF,
@@ -39,7 +40,9 @@ where
     let from_agent = fb.is_agent();
     let quote_style = if fb.selected_text.is_empty() { "display:none" } else { "" };
     // Store scroll data in a signal so the onclick closure only captures Copy types (signals)
-    let scroll_data: Signal<(String, String)> = Signal::new((fb.selected_text.clone(), fb.context_block.clone()));
+    let scroll_data = Signal::new(Passage::of(&fb));
+    let id = Signal::new(fb.id.clone());
+    let changed = move || id.with(|id| pane.tools.changed_passages.with(|changed| changed.contains(id)));
     let quote_line = if !fb.selected_text.is_empty() {
         format!("\u{201c}{}\u{201d}", ellipsize(&fb.selected_text, 80))
     } else { String::new() };
@@ -74,9 +77,12 @@ where
                     // Set the signal (for cross-chapter navigation), and scroll now (for
                     // same-chapter clicks).
                     scroll_target.set(Some(data.clone()));
-                    scroll_to_text_in_editor(pane, &data.0, &data.1);
+                    scroll_to_text_in_editor(pane, &data);
                 },
                 {quote_line}
+            }
+            if changed() {
+                div { class: "feedback-changed", {plotweb_common::feedback_place::CHANGED} }
             }
             div { class: "feedback-comment", {comment_line} }
             div { class: "feedback-replies",
@@ -112,7 +118,7 @@ where
     AR: Fn(String) -> ARO + 'static + Copy,
     RF: Fn(String) -> RFO + 'static + Copy,
     DF: Fn(String) -> DFO + 'static + Copy,
-    NF: Fn(String, String, String) -> NFO + 'static + Copy,
+    NF: Fn(String, Passage) -> NFO + 'static + Copy,
     ARO: Fn() + 'static,
     RFO: Fn() + 'static,
     DFO: Fn() + 'static,
@@ -127,8 +133,7 @@ where
     let fb_comment = fb.comment.clone();
     let quote_style = if fb.selected_text.is_empty() { "display:none" } else { "" };
     let nav_chapter_id = fb.chapter_id.clone();
-    let nav_selected_text = fb.selected_text.clone();
-    let nav_context_block = fb.context_block.clone();
+    let nav_passage = Passage::of(&fb);
     let quote_text = if !fb.selected_text.is_empty() {
         format!("\u{201c}{}\u{201d}", ellipsize(&fb.selected_text, 100))
     } else { String::new() };
@@ -183,7 +188,7 @@ where
             }
 
             div { class: "feedback-quote", style: quote_style,
-                onclick: navigate_to_feedback(nav_chapter_id, nav_selected_text, nav_context_block),
+                onclick: navigate_to_feedback(nav_chapter_id, nav_passage),
                 {quote_text}
             }
             div { class: "feedback-comment", {fb_comment} }
@@ -258,7 +263,7 @@ where
     AR: Fn(String) -> ARO + 'static + Copy,
     RF: Fn(String) -> RFO + 'static + Copy,
     DF: Fn(String) -> DFO + 'static + Copy,
-    NF: Fn(String, String, String) -> NFO + 'static + Copy,
+    NF: Fn(String, Passage) -> NFO + 'static + Copy,
     ARO: Fn() + 'static,
     RFO: Fn() + 'static,
     DFO: Fn() + 'static,

@@ -1575,7 +1575,8 @@ async fn the_agent_reads_searches_and_comments_in_a_second_manuscript() {
     let listed = call_ok(&mut app, &token, "list_feedback", json!({ "book_id": book })).await;
     assert_eq!(listed["feedback"][0]["chapter_title"], json!("Low water"), "{listed}");
     let rail = app.get(&format!("/api/books/{book}/feedback")).await;
-    assert!(rail.json.as_array().unwrap().iter().any(|f| f["chapter_id"] == json!("t1")), "{}", rail.json);
+    let left = rail.json.as_array().unwrap().iter().find(|f| f["chapter_id"] == json!("t1")).expect("in the rail");
+    assert!(left["anchor"]["start"].is_string(), "its place is kept as a reader's is: {left}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

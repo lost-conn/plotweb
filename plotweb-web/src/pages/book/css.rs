@@ -2018,9 +2018,18 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 .feedback-highlight-5 { animation-delay: -1.25s; }
 .feedback-highlight-6 { animation-delay: -1.5s; }
 .feedback-highlight-7 { animation-delay: -1.75s; }
+/* The spot words were at that are gone: an edge of the character beside it. */
+.feedback-spot-after { border-right: 2px solid #099268; }
+.feedback-spot-before { border-left: 2px solid #099268; }
 /* No animation to show it (`app_shell.rs`): it stays as it is until it is taken away. */
 @media (prefers-reduced-motion: reduce) {
     .feedback-highlight { background-color: #099268; color: #c3fae8; }
+}
+
+.feedback-changed {
+    color: var(--rinch-color-dimmed);
+    font-size: var(--pw-text-xs);
+    margin-bottom: 4px;
 }
 
 .feedback-comment {

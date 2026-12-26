@@ -310,7 +310,7 @@ test("a page of several sections lists the comments of them all, and two on the 
       "On the first scene.",
       "On the second scene.",
     ]);
-    await expect(cards(reader).first()).toContainText("These words have changed since.");
+    await expect(cards(reader).first()).toContainText("This passage has changed.");
     // The marks lie in one another, and each has its own comment.
     for (const said of ["The same words again.", "On the first scene."]) {
       await cards(reader).filter({ hasText: said }).locator(".reader-fb-said").click();

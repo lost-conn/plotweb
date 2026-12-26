@@ -18,15 +18,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use plotweb_common::feedback_place::{CHANGED, VisibleText};
 use plotweb_common::{
-    BetaFeedback, BetaFeedbackReply, CreateBetaReplyRequest, ReaderPage, markdown::decode_entities,
+    BetaFeedback, BetaFeedbackReply, CreateBetaReplyRequest, FeedbackPlaces, ReaderPage, markdown::decode_entities,
 };
 use rinch::prelude::*;
 use rinch_core::reactive::unowned;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 
 use crate::api;
-use crate::pages::quote_match::find_quote;
+use crate::pages::quote_match::find_passage;
 use crate::pages::reader::beta_error_text;
 use crate::pages::reply_field::reply_field;
 
@@ -158,19 +159,26 @@ pub fn words(html: &str) -> String {
 }
 
 /// The comments left on the open page: section by section, in the order of the words they are
-/// about, and whether those words are still there. `all` is newest first; `sections` are the
-/// page's, with their [`words`].
-pub fn on_page(all: &[BetaFeedback], sections: &[(String, String)]) -> Vec<(String, bool)> {
+/// about, and what became of those. `all` is newest first; `sections` are the page's, with
+/// their [`words`], and `places` what the server says of it.
+pub fn on_page(all: &[BetaFeedback], sections: &[(String, VisibleText)], places: &FeedbackPlaces) -> Vec<(String, Place)> {
     let mut out = Vec::new();
     for (section, text) in sections {
         let mut here: Vec<_> = all
             .iter()
             .rev()
             .filter(|f| f.chapter_id == *section)
-            .map(|f| (find_quote(text, &f.selected_text, &f.context_block).map(|(at, _)| at), f))
+            .map(|f| (find_passage(text, &f.selected_text, &f.context_block, places.get(&f.id)), f))
             .collect();
-        here.sort_by_key(|(at, _)| at.unwrap_or(usize::MAX));
-        out.extend(here.into_iter().map(|(at, f)| (f.id.clone(), at.is_some())));
+        here.sort_by_key(|(found, _)| found.map_or(usize::MAX, |f| f.start));
+        out.extend(here.into_iter().map(|(found, f)| {
+            let place = match found {
+                Some(found) if !found.changed => Place::InText,
+                Some(_) => Place::Changed,
+                None => Place::WordsGone,
+            };
+            (f.id.clone(), place)
+        }));
     }
     out
 }
@@ -315,11 +323,13 @@ pub fn not_done(what: &str, e: &api::ApiError) -> String {
 }
 
 /// How a comment is listed.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
     /// It leads to its words.
     InText,
-    /// Its words have been changed or cut since: it leads to its chapter.
+    /// They have been changed or cut since: it leads to what is there, or to where they were.
+    Changed,
+    /// They are not there, nor is it known where they were: it leads to its chapter.
     WordsGone,
     /// Its chapter is not in what the reader can open.
     Unreachable,
@@ -368,8 +378,8 @@ fn card(
                 }
                 div { class: "reader-fb-comment", {move || fb.get().map(|f| f.comment).unwrap_or_default()} }
             }
-            if place() == Place::WordsGone {
-                div { class: "reader-fb-aside", "These words have changed since." }
+            if matches!(place(), Place::Changed | Place::WordsGone) {
+                div { class: "reader-fb-aside", {CHANGED} }
             }
             if resolved() {
                 div { class: "reader-fb-aside", "Resolved" }
@@ -445,7 +455,7 @@ const NONE_AT_ALL_DESKTOP: &str = "You have left no feedback yet.";
 pub fn sidebar(
     __scope: &mut RenderScope,
     notes: Notes,
-    here: Memo<Vec<(String, bool)>>,
+    here: Memo<Vec<(String, Place)>>,
     go: impl Fn(String) + Copy + 'static,
     close: impl Fn() + Copy + 'static,
     again: impl Fn() + Copy + 'static,
@@ -474,9 +484,8 @@ pub fn sidebar(
                         div { key: id.clone(),
                             {{
                                 let of = Signal::new(id.clone());
-                                let place = move || match of.with(|of| here.get().iter().find(|(id, _)| id == of).map(|h| h.1)) {
-                                    Some(false) => Place::WordsGone,
-                                    _ => Place::InText,
+                                let place = move || {
+                                    of.with(|of| here.get().iter().find(|(id, _)| id == of).map_or(Place::InText, |h| h.1))
                                 };
                                 card(__scope, notes, id.clone(), place, go)
                             }}
@@ -771,6 +780,7 @@ mod tests {
             created_at: String::new(),
             replies: Vec::new(),
             source: "reader".into(),
+            anchor: None,
         }
     }
 
@@ -834,12 +844,20 @@ mod tests {
         // Newest first, as the server sends them.
         let all =
             [left("late", "s2", "gulls"), left("gone", "s1", "cut words"), left("else", "s9", "x"), left("b", "s1", "road"), left("a", "s1", "salt")];
-        let sections =
-            [("s1".to_string(), "the salt road".to_string()), ("s2".to_string(), "gulls".to_string())];
-        let got = on_page(&all, &sections);
-        let got: Vec<_> = got.iter().map(|(id, there)| (id.as_str(), *there)).collect();
-        assert_eq!(got, [("a", true), ("b", true), ("gone", false), ("late", true)]);
-        assert_eq!(on_page(&all, &[]), []);
+        let text = |of: &str| VisibleText::of(of.to_string());
+        let sections = [("s1".to_string(), text("the salt road")), ("s2".to_string(), text("gulls"))];
+        let none = FeedbackPlaces::new();
+        let got = on_page(&all, &sections, &none);
+        let got: Vec<_> = got.iter().map(|(id, place)| (id.as_str(), *place)).collect();
+        use Place::*;
+        assert_eq!(got, [("a", InText), ("b", InText), ("gone", WordsGone), ("late", InText)]);
+        assert_eq!(on_page(&all, &[], &none), []);
+        // The server knows where the words that are gone were.
+        let spot = plotweb_common::feedback_place::TextSpot { start: 3, end: 3, within: sections[0].1.fingerprint().into() };
+        let places = [("gone".to_string(), plotweb_common::feedback_place::FeedbackPlace { spot, changed: true, leads: false })].into();
+        let got = on_page(&all, &sections, &places);
+        let got: Vec<_> = got.iter().map(|(id, place)| (id.as_str(), *place)).collect();
+        assert_eq!(got, [("gone", Changed), ("a", InText), ("b", InText), ("late", InText)]);
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod audit;
 pub mod auth;
 pub mod backfill;
 pub mod backup;
+pub mod beta_anchors;
 pub mod beta_delete;
 pub mod beta_downloads;
 pub mod beta_frozen;

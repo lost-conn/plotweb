@@ -506,6 +506,10 @@ pub struct BetaFeedback {
     /// anything written before agents could comment, which were all readers.
     #[serde(default = "default_feedback_source")]
     pub source: String,
+    /// Where its passage is in the text's document. The author's only, and only while that
+    /// document is the one it was made in; without it the quote is searched for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<feedback_place::FeedbackAnchor>,
 }
 
 /// What a live beta link answers (403) while its manuscript is in the trash (phase P,
@@ -538,6 +542,10 @@ pub struct CreateBetaFeedbackRequest {
     pub selected_text: String,
     pub context_block: String,
     pub comment: String,
+    /// Where in the section's text, as this reader has it, the words were selected. Older
+    /// clients do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<feedback_place::TextSpot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -613,6 +621,23 @@ pub struct ReaderPageContent {
     #[serde(default)]
     pub kind: tree::PageKind,
     pub sections: Vec<ReaderPageSection>,
+    /// Where the passages of this reader's comments are on it, by comment. One that is not
+    /// here is searched for.
+    #[serde(default, skip_serializing_if = "FeedbackPlaces::is_empty")]
+    pub places: FeedbackPlaces,
+}
+
+/// See [`ReaderPageContent::places`].
+pub type FeedbackPlaces = std::collections::BTreeMap<String, feedback_place::FeedbackPlace>;
+
+/// One section read by itself (`GET /api/beta/{token}/chapters/{id}`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReaderChapter {
+    #[serde(flatten)]
+    pub chapter: Chapter,
+    /// As [`ReaderPageContent::places`].
+    #[serde(default, skip_serializing_if = "FeedbackPlaces::is_empty")]
+    pub places: FeedbackPlaces,
 }
 
 /// One section's text on a page. Feedback, marks and reading positions name its `id`.
@@ -756,6 +781,7 @@ pub mod note_time;
 /// Phase P1 tree core (projects: manuscripts as trees + project-wide notes). A library
 /// only: nothing calls it yet.
 pub mod tree;
+pub mod feedback_place;
 pub mod link_defaults;
 pub mod link_limit;
 pub mod word_goal;
@@ -1093,6 +1119,7 @@ mod feedback_source_tests {
             created_at: "2026-01-01 00:00:00".into(),
             replies: vec![],
             source: FEEDBACK_SOURCE_AGENT.into(),
+            anchor: None,
         };
         let back: BetaFeedback =
             serde_json::from_str(&serde_json::to_string(&fb).unwrap()).unwrap();

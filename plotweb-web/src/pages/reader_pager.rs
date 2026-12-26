@@ -16,6 +16,9 @@
 
 use rinch::prelude::NodeHandle;
 
+use plotweb_common::feedback_place::VisibleText;
+
+use crate::pages::quote_match::Found;
 use crate::pages::reader_place::Span;
 
 /// Slack for layout rounding when comparing positions (px).
@@ -196,9 +199,14 @@ fn section_el(el: &NodeHandle, i: usize) -> Option<NodeHandle> {
     el.children().into_iter().filter(|c| c.get_attribute("data-section").is_some()).nth(i)
 }
 
-/// Where a comment's quote begins in the open page's `section`th section: which of its leaf
-/// blocks holds it, and how far down the column its first line is.
-pub fn quote_place(el: &NodeHandle, section: usize, quote: &str, context: &str) -> Option<(usize, f64)> {
+/// Where a comment's passage begins in the open page's `section`th section (`find` finds it in
+/// the section's text): which of its leaf blocks holds it, and how far down the column its
+/// first line is.
+pub fn passage_place(
+    el: &NodeHandle,
+    section: usize,
+    find: impl FnOnce(&VisibleText) -> Option<Found>,
+) -> Option<(usize, f64)> {
     let section = section_el(el, section)?;
     let origin = section.get_layout_bounds()?.1 as f64;
     let mut text = String::new();
@@ -210,7 +218,7 @@ pub fn quote_place(el: &NodeHandle, section: usize, quote: &str, context: &str) 
         blocks.push((text.len(), block.clone(), top));
         text.push_str(&block.text_content().unwrap_or_default());
     });
-    let (at, _) = crate::pages::quote_match::find_quote(&text, quote, context)?;
+    let at = find(&VisibleText::of(text))?.start;
     let i = blocks.iter().rposition(|(from, ..)| *from <= at)?;
     let (from, block, top) = &blocks[i];
     let line = block

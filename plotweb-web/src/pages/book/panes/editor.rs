@@ -10,6 +10,7 @@ use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use crate::pages::editor_utils;
 use crate::rinch_backend::{Editor, ScrollAlign};
 
+use super::super::passages::{self, Passage};
 use super::super::quote_highlight;
 use super::super::sigils;
 use super::super::{bars, scene_card};
@@ -47,16 +48,17 @@ fn focus_editor_from_blank_click(handle: &crate::rinch_backend::EditorHandle) {
     handle.focus();
 }
 
-/// Scroll `pane`'s editor to the words a comment quotes and highlight them for a moment
-/// (`quote_highlight`), told apart by `context_block` if the scene has them more than once.
+/// Scroll `pane`'s editor to the passage a comment is about, or the spot it was at, and
+/// highlight it for a moment (`quote_highlight`).
 ///
 /// While the scene is still being opened this waits: the document stored here replaces the
 /// text on screen when it comes (`local_store::attach_chapter`), and a highlight with it.
-pub(in crate::pages::book) fn scroll_to_text_in_editor(pane: PaneState, selected_text: &str, context_block: &str) {
+pub(in crate::pages::book) fn scroll_to_text_in_editor(pane: PaneState, passage: &Passage) {
     if !crate::local_store::waits_for_text(pane.id) {
         let handle = pane.handle.get();
-        let Some((from, to)) = quote_highlight::find(&handle.doc(), selected_text, context_block) else {
-            log::warn!("scroll_to_text: '{}' is not in the scene", truncate_chars(selected_text, 40));
+        let found = passages::locate(&handle, std::slice::from_ref(passage)).pop().flatten();
+        let Some(passages::Found { from, to, .. }) = found else {
+            log::warn!("scroll_to_text: '{}' is not in the scene", truncate_chars(&passage.quote, 40));
             return;
         };
         quote_highlight::show(&handle, from, to);
@@ -64,12 +66,12 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(pane: PaneState, selected
         handle.scroll_into_view_aligned(from, to, ScrollAlign::Fraction(1.0 / 3.0));
         return;
     }
-    let (scene, quote) = (pane.loaded.get(), (selected_text.to_string(), context_block.to_string()));
+    let (scene, passage) = (pane.loaded.get(), passage.clone());
     rinch_core::reactive::unowned(|| {
         rinch_core::set_timeout(50, move || {
             // Not once the page is left, or the pane shows something else.
             if pane.loaded.is_alive() && pane.loaded.get() == scene {
-                scroll_to_text_in_editor(pane, &quote.0, &quote.1);
+                scroll_to_text_in_editor(pane, &passage);
             }
         })
     });

@@ -13,6 +13,7 @@ use crate::api;
 use crate::store::AppStore;
 
 use super::BookPane;
+use super::passages::Passage;
 use super::state::{BookState, PaneState};
 use super::{flush, panes, scene_card, scene_nav, surface};
 
@@ -107,20 +108,17 @@ pub(super) fn beta_readers(__scope: &mut RenderScope, state: BookState, store: A
         move |id: String| move || author_reply(state, &id),
         move |id: String| move || resolve_feedback(state, &id),
         move |id: String| move || delete_feedback(state, &id),
-        move |chapter: String, text: String, context: String| {
-            move || navigate_to_feedback(state, store, &chapter, &text, &context)
-        },
+        move |chapter: String, passage: Passage| move || navigate_to_feedback(state, store, &chapter, &passage),
     )
 }
 
 /// Navigate to a feedback item: switch to the chapter editor, open the feedback sidebar,
 /// and scroll to the quoted text after content loads.
-fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, selected_text: &str, context_block: &str) {
-    let quote = (selected_text.to_string(), context_block.to_string());
+fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, passage: &Passage) {
     let here = state.here();
     // Already viewing this chapter: just scroll. (One pane; beside others it is found below.)
     if here.scene().as_deref() == Some(chapter_id) {
-        open_rail_at(state, here, quote);
+        open_rail_at(state, here, passage);
         return;
     }
     // Otherwise switch chapter and scroll after load — an exit from whatever was open
@@ -132,21 +130,22 @@ fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, sel
     let Some(pane) = shown.or(opened_in) else { return };
     if shown.is_some() {
         panes::chapters::do_switch_chapter_inner(state, store, pane, chapter_id, None);
-        open_rail_at(state, pane, quote);
+        open_rail_at(state, pane, passage);
         return;
     }
-    state.pending_feedback_scroll.set(Some(quote));
+    state.pending_feedback_scroll.set(Some(passage.clone()));
     pane.tools.show_feedback_sidebar.set(true);
     panes::chapters::do_switch_chapter_inner(state, store, pane, chapter_id, Some(state.pending_feedback_scroll));
 }
 
-/// The rail of `pane`, which shows the scene already, and `quote` in its text: once the text
+/// The rail of `pane`, which shows the scene already, and `passage` in its text: once the text
 /// is laid out beside a rail that was closed, which would take the words out of sight again.
-fn open_rail_at(state: BookState, pane: PaneState, quote: (String, String)) {
+fn open_rail_at(state: BookState, pane: PaneState, passage: &Passage) {
     let closed = !untracked(|| pane.tools.show_feedback_sidebar.get());
     panes::editor::show_feedback(state, pane, true);
     let scene = pane.scene();
-    let scroll = move || panes::editor::scroll_to_text_in_editor(pane, &quote.0, &quote.1);
+    let passage = passage.clone();
+    let scroll = move || panes::editor::scroll_to_text_in_editor(pane, &passage);
     if !closed {
         return scroll();
     }

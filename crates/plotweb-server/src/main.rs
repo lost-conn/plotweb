@@ -168,6 +168,7 @@ async fn main() {
     let history_state = state.clone();
     let links_state = state.clone();
     let limits_state = state.clone();
+    let anchors_state = state.clone();
     let history_boot_state = state.clone();
 
     // Static files — serve the built frontend, with SPA fallback to index.html
@@ -237,6 +238,9 @@ async fn main() {
 
     // What is stored of how far each beta link reads follows the manuscript.
     tokio::spawn(plotweb_server::beta_limits::run(limits_state));
+
+    // Comments from before their places were kept get one where there is one possible match.
+    tokio::spawn(plotweb_server::beta_anchors::run_boot(anchors_state));
 
     // Boot is done: hand the listener over to the app.
     gate.open(app);

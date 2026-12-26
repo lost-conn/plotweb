@@ -926,6 +926,11 @@ pub async fn reader_page(
         &section_id,
     )
     .await;
+    let mut read = read;
+    if let Ok(crate::beta_frozen::ReaderPageRead::Page(page)) = &mut read {
+        let sections = page.sections.iter().map(|s| (s.id.clone(), s.content.clone())).collect();
+        page.places = crate::beta_anchors::on_page(&state, &link.string("uuid").unwrap_or_default(), sections).await;
+    }
     page_answer(read, |content| images_for_reader(content, &book_id, &token))
 }
 
@@ -1011,6 +1016,7 @@ pub async fn reader_chapter(
                 return (StatusCode::FORBIDDEN, Json(json!({ "error": "chapter not accessible" })));
             }
 
+            let places = crate::beta_anchors::on_page(&state, &link_id, vec![(ch.id.clone(), ch.content.clone())]).await;
             // Rewrite image URLs so beta readers can access them via their token
             let content = images_for_reader(ch.content, &book_id, &token);
             let chapter = Chapter {
@@ -1023,7 +1029,7 @@ pub async fn reader_chapter(
                 created_at: ch.created_at,
                 updated_at: ch.updated_at,
             };
-            (StatusCode::OK, Json(serde_json::to_value(chapter).unwrap()))
+            (StatusCode::OK, Json(json!(ReaderChapter { chapter, places })))
         }
         None => (StatusCode::NOT_FOUND, Json(json!({ "error": "chapter not found" }))),
     }
@@ -1274,8 +1280,20 @@ pub async fn reader_create_feedback(
     let _ = state.rhype.create(format!("BetaFeedback.create({fields})")).await;
 
     let comment = req.comment.trim().to_string();
+    let anchor = crate::beta_anchors::on_comment(
+        &state,
+        crate::beta_anchors::Left {
+            feedback_id: &id,
+            link_id: &link_id,
+            book_id: &book_id,
+            section_id: &req.chapter_id,
+            quote: &req.selected_text,
+            spot: req.spot.as_ref(),
+        },
+    )
+    .await;
 
-    broadcast_for(&state, &book_id, Some(&link_id), false, &WsMessage::NewFeedback(BetaFeedback {
+    let feedback = BetaFeedback {
         id: id.clone(),
         link_id: link_id.clone(),
         chapter_id: req.chapter_id.clone(),
@@ -1287,7 +1305,11 @@ pub async fn reader_create_feedback(
         created_at: now,
         replies: Vec::new(),
         source: FEEDBACK_SOURCE_READER.to_string(),
-    }));
+        anchor: None,
+    };
+    // The reader's own tabs, and the author, whose alone the anchor is.
+    state.broadcaster.broadcast(&crate::ws::reader_channel(&link_id), &WsMessage::NewFeedback(feedback.clone()));
+    state.broadcaster.broadcast(&book_id, &WsMessage::NewFeedback(BetaFeedback { anchor, ..feedback }));
 
     // Email notification to the book author
     if let Some(ref email_service) = state.email {
@@ -1414,7 +1436,8 @@ pub async fn list_book_feedback(
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
     }
 
-    let feedback = book_feedback(&state, &book_id).await;
+    let mut feedback = book_feedback(&state, &book_id).await;
+    crate::beta_anchors::attach(&state, &book_id, &mut feedback).await;
     (StatusCode::OK, Json(serde_json::to_value(feedback).unwrap()))
 }
 
@@ -1476,6 +1499,10 @@ pub async fn delete_feedback(
             .rhype
             .exec(format!("BetaFeedback.filter(.uuid == {}).delete()", quote(&feedback_id)))
             .await;
+        // A row left behind is dropped at the next start (`beta_anchors::catch_up`).
+        if let Err(e) = crate::beta_anchors::forget(&state.db, &feedback_id).await {
+            eprintln!("[beta] comment {feedback_id}: its place was not removed: {e}");
+        }
     }
 
     // An id that was never an agent's goes to the author (and its thread's link when it
@@ -1814,6 +1841,7 @@ async fn row_to_feedback(
             .string("source")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| FEEDBACK_SOURCE_READER.to_string()),
+        anchor: None,
     }
 }
 
@@ -1953,6 +1981,18 @@ pub(crate) async fn create_agent_feedback(
         .await
         .map_err(|e| e.to_string())?;
 
+    let anchor = crate::beta_anchors::on_comment(
+        state,
+        crate::beta_anchors::Left {
+            feedback_id: &id,
+            link_id: "",
+            book_id,
+            section_id: chapter_id,
+            quote: selected_text,
+            spot: None,
+        },
+    )
+    .await;
     let feedback = BetaFeedback {
         id,
         link_id: String::new(),
@@ -1965,6 +2005,7 @@ pub(crate) async fn create_agent_feedback(
         created_at: now,
         replies: Vec::new(),
         source: FEEDBACK_SOURCE_AGENT.to_string(),
+        anchor,
     };
     broadcast_for(state, book_id, None, true, &WsMessage::NewFeedback(feedback.clone()));
     Ok(feedback)

@@ -71,6 +71,7 @@ async fn delete_held(state: &AppState, book_id: &str, link_id: &str) -> Result<(
         .map_err(|e| e.to_string())?;
     crate::beta_downloads::forget(&state.db, link_id).await.map_err(|e| e.to_string())?;
     crate::beta_limits::forget(&state.db, link_id).await.map_err(|e| e.to_string())?;
+    crate::beta_anchors::forget_link(&state.db, link_id).await.map_err(|e| e.to_string())?;
     crate::beta_frozen::drop_frozen(state, link_id).await?;
     store(state, move |dir| crate::sync::store_delete(dir, &key)).await
 }
@@ -108,6 +109,7 @@ pub async fn delete_for_book(state: &AppState, book_id: &str) -> Result<(), Stri
     }
     crate::beta_downloads::forget_book(&state.db, book_id).await.map_err(|e| e.to_string())?;
     crate::beta_limits::forget_book(&state.db, book_id).await.map_err(|e| e.to_string())?;
+    crate::beta_anchors::forget_book(&state.db, book_id).await.map_err(|e| e.to_string())?;
     delete_feedback(state, &format!(".book_id == {}", quote(book_id))).await
 }
 

@@ -156,6 +156,7 @@ fn page_content(
                 content: c.content,
             })
             .collect(),
+        places: Default::default(),
     }
 }
 
