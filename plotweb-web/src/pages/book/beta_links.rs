@@ -12,14 +12,17 @@
 use rinch::prelude::*;
 use rinch_core::untracked;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
-use plotweb_common::link_defaults::{LinkDefaults, parse_limit};
-use plotweb_common::{BetaReaderLink, CreateBetaLinkRequest, UpdateBetaLinkRequest};
+use plotweb_common::link_defaults::{LinkDefaults, StartLimit, count_beside};
+use plotweb_common::tree::Tree;
+use plotweb_common::link_limit::{Limit, UpTo, count_within, places};
+use plotweb_common::{BetaReaderLink, CreateBetaLinkRequest, LinkPlace, UpdateBetaLinkRequest};
 
 use crate::api;
-use crate::binder_model;
+use crate::binder_model::{self, BinderView, StopRow};
 use crate::components::sheet::Sheet;
 use crate::store::AppStore;
 
+use super::link_stop::{self, LinkStop, StopPicker, Stops};
 use super::state::BookState;
 use super::{open_ms, tools};
 
@@ -30,8 +33,11 @@ use super::{open_ms, tools};
 #[derive(Clone, Copy)]
 pub(in crate::pages::book) struct LinkForm {
     pub name: Signal<String>,
-    /// How many of the manuscript's top-level parts, as typed; empty = all.
-    pub limit: Signal<String>,
+    /// Where the reader has to stop, the list it is chosen from, and why that is refused.
+    pub stop: Signal<LinkStop>,
+    picker: StopPicker,
+    /// The outline of the edited link's own version, while it is pinned.
+    copy: Signal<Copied>,
     pub pinned: Signal<bool>,
     /// "Allow downloads". Off for every new link, whatever its manuscript's start from.
     pub downloads: Signal<bool>,
@@ -46,7 +52,9 @@ impl LinkForm {
     pub(in crate::pages::book) fn new() -> LinkForm {
         LinkForm {
             name: Signal::new(String::new()),
-            limit: Signal::new(String::new()),
+            stop: Signal::new(LinkStop::All),
+            picker: StopPicker::new(),
+            copy: Signal::new(Copied::Coming),
             pinned: Signal::new(false),
             downloads: Signal::new(false),
             username: Signal::new(String::new()),
@@ -56,10 +64,11 @@ impl LinkForm {
     }
 
     /// Empty, but for what its manuscript's new links start from.
-    fn start(self, defaults: LinkDefaults) {
+    fn start(self, stop: LinkStop, pinned: bool) {
         self.name.set(String::new());
-        self.limit.set(defaults.limit.map(|n| n.to_string()).unwrap_or_default());
-        self.pinned.set(defaults.pinned);
+        self.stop.set(stop);
+        self.picker.close();
+        self.pinned.set(pinned);
         self.downloads.set(false);
         self.username.set(String::new());
         self.unnamed.set(false);
@@ -68,7 +77,9 @@ impl LinkForm {
     /// As `link` is.
     fn load(self, link: &BetaReaderLink) {
         self.name.set(link.reader_name.clone());
-        self.limit.set(limit_field(link.max_chapter_index));
+        self.stop.set(stop_of(link));
+        self.picker.close();
+        self.copy.set(Copied::Coming);
         self.pinned.set(link.pinned_commit.is_some());
         self.downloads.set(link.allow_downloads);
         self.username.set(link.username.clone().unwrap_or_default());
@@ -94,18 +105,93 @@ impl LinkForm {
     }
 }
 
-/// A stored limit (a place, from 0) as the field shows it (a count, from 1).
-fn limit_field(max_chapter_index: Option<i64>) -> String {
-    max_chapter_index.map(|max| (max + 1).to_string()).unwrap_or_default()
+/// Where a link stops as its sheet starts with it.
+fn stop_of(link: &BetaReaderLink) -> LinkStop {
+    match (link.limit.as_ref().and_then(|l| l.node.clone()), link.max_chapter_index) {
+        (_, None) => LinkStop::All,
+        (Some(node), _) => LinkStop::UpTo(node),
+        (None, Some(max)) => LinkStop::First(max),
+    }
 }
 
-/// The field as a limit to store. Left as `was` (the link being edited has it), it stays
-/// that, readable or not.
-fn limit_typed(text: &str, was: Option<i64>) -> Result<Option<i64>, &'static str> {
-    if text == limit_field(was) {
-        return Ok(was);
+/// Where new links stop, as the sheet of one of manuscript `root` starts with it.
+fn start_of(view: Option<&BinderView>, root: &str, limit: &StartLimit) -> LinkStop {
+    match limit {
+        StartLimit::All => LinkStop::All,
+        StartLimit::First(n) => LinkStop::First(*n as i64 - 1),
+        StartLimit::UpTo { node, .. } if view.is_some_and(|v| v.title_in(root, node).is_some()) => {
+            LinkStop::UpTo(node.clone())
+        }
+        StartLimit::UpTo { .. } => LinkStop::Ask,
     }
-    Ok(parse_limit(text)?.map(|n| n as i64 - 1))
+}
+
+const ASK: &str = "Choose where the reader stops.";
+
+/// A chosen stop as a request says it: the node, and the count for a server that knows
+/// only counts, no more than it.
+fn asked(view: Option<&BinderView>, root: &str, stop: &LinkStop) -> Result<(Option<String>, Option<i64>), &'static str> {
+    Ok(match stop {
+        LinkStop::All => (None, None),
+        LinkStop::First(max) => (None, Some(*max)),
+        LinkStop::UpTo(node) => {
+            let limit = Limit::UpTo(UpTo { node: node.clone(), before: Vec::new() });
+            (Some(node.clone()), Some(view.map_or(-1, |v| count_within(&v.places(root), &limit))))
+        }
+        LinkStop::Ask => return Err(ASK),
+    })
+}
+
+/// "Up to Low water", as the field says a stop; `link`: the one being edited.
+fn said(view: Option<&BinderView>, root: &str, stop: &LinkStop, copy: &Copied, link: Option<&BetaReaderLink>) -> String {
+    let limit = link.filter(|l| stop_of(l) == *stop).and_then(|l| l.limit.clone()).unwrap_or_default();
+    let title = match stop {
+        LinkStop::All => return "Whole manuscript".to_string(),
+        LinkStop::Ask => return "Choose\u{2026}".to_string(),
+        LinkStop::UpTo(_) if limit.gone.is_some() => {
+            return format!("{} (not in the manuscript any more)", limit.gone.unwrap_or_default());
+        }
+        LinkStop::UpTo(node) => limit
+            .after
+            .or_else(|| copy.rows()?.iter().find(|r| r.id == *node).map(|r| r.title.clone()))
+            .or_else(|| view?.title_in(root, node)),
+        LinkStop::First(max) if *max < 0 => return "Nothing".to_string(),
+        LinkStop::First(max) => limit.after.or_else(|| view?.title_of_first(root, *max as u64 + 1)),
+    };
+    match (title, stop) {
+        (Some(title), _) => format!("Up to {title}"),
+        (None, LinkStop::First(max)) => {
+            format!("Up to {} {}", binder_model::link_unit(view.and_then(|v| v.meta_of(root))), max + 1)
+        }
+        (None, _) => "Up to a chapter not shown here".to_string(),
+    }
+}
+
+/// The outline of what a link reads, for one the binder does not show: a pinned link's
+/// copy.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(in crate::pages::book) enum Copied {
+    #[default]
+    Coming,
+    Here(Vec<StopRow>),
+    Failed,
+}
+
+impl Copied {
+    fn rows(&self) -> Option<&[StopRow]> {
+        match self {
+            Copied::Here(rows) => Some(rows),
+            _ => None,
+        }
+    }
+
+    fn stops(self) -> Stops {
+        match self {
+            Copied::Here(rows) => Stops { rows, note: None },
+            Copied::Coming => Stops { rows: Vec::new(), note: Some("Fetching the chapters of this link's version\u{2026}") },
+            Copied::Failed => Stops { rows: Vec::new(), note: Some("The chapters of this link's version could not be fetched.") },
+        }
+    }
 }
 
 /// Open the sheet for a new link to the open manuscript of `state`'s pane, with what that
@@ -113,16 +199,109 @@ fn limit_typed(text: &str, was: Option<i64>) -> Result<Option<i64>, &'static str
 pub(super) fn open_new(state: BookState, store: AppStore) {
     let root = open_ms::current(state, store);
     let defaults = root.as_deref().map(|root| defaults_of(store, root)).unwrap_or_default();
-    state.new_link.start(defaults);
+    let stop = store.binder.with(|b| start_of(b.as_ref(), root.as_deref().unwrap_or_default(), &defaults.limit));
+    state.new_link.start(stop, defaults.pinned);
     state.new_link_root.set(root);
     state.beta_link_error.set(None);
     state.show_beta_link_modal.set(true);
 }
 
-fn open_edit(state: BookState, link: BetaReaderLink) {
+fn open_edit(state: BookState, store: AppStore, link: BetaReaderLink) {
     state.edit_link.load(&link);
+    if link.pinned_commit.is_some() || store.binder.with(Option::is_none) {
+        fetch_copy(state, link.id.clone());
+    }
     state.beta_link_error.set(None);
     state.editing_beta_link.set(Some(link));
+}
+
+/// Ask what link `id` reads, for its sheet to choose from.
+fn fetch_copy(state: BookState, id: String) {
+    let url = format!("/api/books/{}/beta-links/{id}/outline", state.bid_signal.get());
+    api::get::<Vec<LinkPlace>>(&url, move |places| {
+        if !state.live() || state.editing_beta_link.with(|l| l.as_ref().is_none_or(|l| l.id != id)) {
+            return;
+        }
+        let row = |p: LinkPlace| StopRow { id: p.id, numeral: None, title: p.title, depth: p.depth };
+        state.edit_link.copy.set(match places {
+            Ok(places) => Copied::Here(places.into_iter().map(row).collect()),
+            Err(_) => Copied::Failed,
+        });
+    });
+}
+
+/// What link `editing` (or a new one) of manuscript `root` can stop at, on the version its
+/// sheet has it read.
+fn stops(store: AppStore, form: LinkForm, root: &str, editing: Option<&BetaReaderLink>) -> Stops {
+    let own = editing.is_some_and(|l| l.pinned_commit.is_some()) && form.pinned.get();
+    store.binder.with(|b| match b {
+        Some(view) if !own => Stops { rows: view.stops(root), note: None },
+        None if editing.is_none() => Stops { rows: Vec::new(), note: Some("The chapters of this manuscript are not here yet.") },
+        _ => form.copy.get().stops(),
+    })
+}
+
+/// The links again, as the server has them now.
+fn fetch(state: BookState) {
+    api::get::<Vec<BetaReaderLink>>(&format!("/api/books/{}/beta-links", state.bid_signal.get()), move |links| {
+        if state.live()
+            && let Ok(links) = links
+        {
+            state.beta_links.set(links);
+        }
+    });
+}
+
+/// What the server says of a link's limit follows the manuscript: ask again once a change
+/// to one that a limited link reads has reached it.
+pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppStore) {
+    let read = Memo::new(move || {
+        let roots = store.binder.with(|b| {
+            let Some(view) = b else { return Default::default() };
+            let limited = |l: &BetaReaderLink| l.max_chapter_index.is_some() && l.pinned_commit.is_none();
+            state.beta_links.with(|links| {
+                let links = links.iter().filter(|l| limited(l));
+                links.map(|l| binder_model::link_root(view, l)).collect::<std::collections::BTreeSet<_>>()
+            })
+        });
+        store.binder.with(|b| {
+            let of = |root: String| {
+                let view = b.as_ref()?;
+                let titles = view.stops(&root).into_iter().map(|s| s.title).collect::<Vec<_>>();
+                Some((view.places(&root), titles, root))
+            };
+            roots.into_iter().filter_map(of).collect::<Vec<_>>()
+        })
+    });
+    let told = Signal::new(None);
+    // The links were fetched before the server had all there is here.
+    let early = Signal::new(false);
+    __scope.create_effect(move || {
+        let now = read.get();
+        let project = format!("project:{}", state.bid_signal.get());
+        let sent = !store.structure_unsent.with(|unsent| unsent.contains(&project));
+        untracked(|| {
+            // The first are as the links were fetched with; a manuscript that comes to have a
+            // limited link, too.
+            let was: Option<Vec<_>> = told.get();
+            let known = |root: &str| was.iter().flatten().find(|w: &&(_, _, String)| w.2 == root);
+            let moved = now.iter().any(|m| known(&m.2).is_some_and(|w| w != m));
+            if !sent {
+                if now.iter().any(|m| known(&m.2).is_none()) {
+                    early.set(true);
+                }
+                return;
+            }
+            let moved = moved || (early.get() && !now.is_empty());
+            early.set(false);
+            if was.as_ref() != Some(&now) {
+                told.set(Some(now));
+            }
+            if moved {
+                fetch(state);
+            }
+        });
+    });
 }
 
 fn create(state: BookState, store: AppStore) {
@@ -131,8 +310,9 @@ fn create(state: BookState, store: AppStore) {
     if form.refuse_unnamed(state, &reader_name) {
         return;
     }
-    let max_chapter_index = match limit_typed(&form.limit.get(), None) {
-        Ok(max) => max,
+    let root = state.new_link_root.get().unwrap_or_default();
+    let (limit_node, max_chapter_index) = match store.binder.with(|b| asked(b.as_ref(), &root, &form.stop.get())) {
+        Ok(asked) => asked,
         Err(why) => return state.beta_link_error.set(Some(why.to_string())),
     };
     state.beta_link_error.set(None);
@@ -142,6 +322,7 @@ fn create(state: BookState, store: AppStore) {
     let req = CreateBetaLinkRequest {
         reader_name,
         max_chapter_index,
+        limit_node,
         pinned_commit: form.pinned.get().then(|| "HEAD".to_string()),
         username,
         manuscript_id: state.new_link_root.get().filter(|_| several),
@@ -161,16 +342,25 @@ fn create(state: BookState, store: AppStore) {
     });
 }
 
-fn save_edit(state: BookState) {
+fn save_edit(state: BookState, store: AppStore) {
     let Some(link) = state.editing_beta_link.get() else { return };
     let form = state.edit_link;
     let name = form.name.get();
     if form.refuse_unnamed(state, &name) {
         return;
     }
-    let max_chapter_index = match limit_typed(&form.limit.get(), link.max_chapter_index) {
-        Ok(max) => max,
-        Err(why) => return state.beta_link_error.set(Some(why.to_string())),
+    let stop = form.stop.get();
+    let (limit_node, max_chapter_index) = if stop == stop_of(&link) {
+        (None, None) // No change
+    } else {
+        let asked = store.binder.with(|b| {
+            let root = b.as_ref().map(|v| binder_model::link_root(v, &link)).unwrap_or_default();
+            asked(b.as_ref(), &root, &stop)
+        });
+        match asked {
+            Ok((node, count)) => (node, Some(count)),
+            Err(why) => return state.beta_link_error.set(Some(why.to_string())),
+        }
     };
     let pinned_commit = match (form.pinned.get(), link.pinned_commit.is_some()) {
         (true, false) => Some(Some("HEAD".to_string())),
@@ -188,14 +378,15 @@ fn save_edit(state: BookState) {
     state.beta_link_error.set(None);
     let req = UpdateBetaLinkRequest {
         reader_name: Some(name),
-        max_chapter_index: Some(max_chapter_index),
+        max_chapter_index,
+        limit_node,
         active: None,
         pinned_commit,
         username,
         allow_downloads: Some(form.downloads.get()).filter(|on| *on != link.allow_downloads),
     };
-    let list = format!("/api/books/{}/beta-links", state.bid_signal.get());
-    api::put::<_, serde_json::Value>(&format!("{list}/{}", link.id), &req, move |result| {
+    let url = format!("/api/books/{}/beta-links/{}", state.bid_signal.get(), link.id);
+    api::put::<_, serde_json::Value>(&url, &req, move |result| {
         if !state.live() {
             return;
         }
@@ -203,13 +394,7 @@ fn save_edit(state: BookState) {
             Ok(_) => {
                 state.editing_beta_link.set(None);
                 // As the server resolved it (the pin, the account).
-                api::get::<Vec<BetaReaderLink>>(&list, move |links| {
-                    if state.live()
-                        && let Ok(links) = links
-                    {
-                        state.beta_links.set(links);
-                    }
-                });
+                fetch(state);
             }
             Err(e) => state.beta_link_error.set(Some(format!("{e}"))),
         }
@@ -219,12 +404,7 @@ fn save_edit(state: BookState) {
 /// The two sheets, the page's: one for a new link, one for the link being edited.
 pub(super) fn render_sheets(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     let submit_new = move || create(state, store);
-    let submit_edit = move || save_edit(state);
-    let new_unit = move || match state.new_link_root.get() {
-        Some(root) => unit_of(store, &root),
-        None => binder_model::link_unit(None),
-    };
-    let edit_unit = move || state.editing_beta_link.with(|l| l.as_ref().map(|l| unit_of_link(store, l))).unwrap_or_default();
+    let submit_edit = move || save_edit(state, store);
     rsx! {
         Fragment {
             Sheet {
@@ -232,7 +412,7 @@ pub(super) fn render_sheets(__scope: &mut RenderScope, state: BookState, store: 
                 onclose: move || state.show_beta_link_modal.set(false),
                 title: "Create Beta Reader Link",
 
-                {render_fields(__scope, state, state.new_link, new_unit, "beta-max-chapter-input", submit_new)}
+                {render_fields(__scope, state, store, state.new_link, false, "beta-stop", submit_new)}
                 Space { h: "lg" }
                 Group {
                     justify: "flex-end",
@@ -245,7 +425,7 @@ pub(super) fn render_sheets(__scope: &mut RenderScope, state: BookState, store: 
                 onclose: move || state.editing_beta_link.set(None),
                 title: "Edit Beta Reader Link",
 
-                {render_fields(__scope, state, state.edit_link, edit_unit, "beta-edit-max-chapter-input", submit_edit)}
+                {render_fields(__scope, state, store, state.edit_link, true, "beta-edit-stop", submit_edit)}
                 Space { h: "lg" }
                 Group {
                     justify: "flex-end",
@@ -261,14 +441,36 @@ pub(super) fn render_sheets(__scope: &mut RenderScope, state: BookState, store: 
 fn render_fields(
     __scope: &mut RenderScope,
     state: BookState,
+    store: AppStore,
     form: LinkForm,
-    unit: impl Fn() -> String + Copy + 'static,
-    limit_id: &'static str,
+    edits: bool,
+    stop_id: &'static str,
     onsubmit: impl Fn() + Copy + 'static,
 ) -> NodeHandle {
-    let LinkForm { name, limit, pinned, downloads, username, unnamed, name_box } = form;
+    let LinkForm { name, stop, picker, copy, pinned, downloads, username, unnamed, name_box } = form;
     let error = state.beta_link_error;
-    let units = move || binder_model::plural(&unit());
+    // The link being edited, and the manuscript it, or the new one, reads.
+    let editing = move || state.editing_beta_link.get().filter(|_| edits);
+    let root = move || match editing() {
+        Some(link) => store.binder.with(|b| b.as_ref().map(|v| binder_model::link_root(v, &link))),
+        None => state.new_link_root.get(),
+    };
+    let stop_field = link_stop::render(
+        __scope,
+        picker,
+        stop_id,
+        "The reader can read",
+        move || {
+            let (root, link) = (root().unwrap_or_default(), editing());
+            store.binder.with(|b| said(b.as_ref(), &root, &stop.get(), &copy.get(), link.as_ref()))
+        },
+        move || stop.get(),
+        move || stops(store, form, &root().unwrap_or_default(), editing().as_ref()),
+        move |to| {
+            error.set(None);
+            stop.set(to);
+        },
+    );
     let toggle_pin = move || pinned.update(|v| *v = !*v);
     let toggle_downloads = move || downloads.update(|v| *v = !*v);
     let name_field: NodeHandle = rsx! {
@@ -293,21 +495,12 @@ fn render_fields(
         Fragment {
             {name_field}
             Space { h: "md" }
-            Text { size: "sm", color: "dimmed",
-                {move || format!("Optionally restrict how many {} the reader can access:", units())}
-            }
+            Text { size: "sm", "The reader can read" }
             Space { h: "xs" }
-            label { class: "beta-form-row",
-                Text { size: "sm", {move || format!("Max {}:", units())} }
-                input {
-                    id: limit_id,
-                    class: "beta-form-limit",
-                    inputmode: "numeric",
-                    maxlength: "6",
-                    placeholder: "All",
-                    value: {move || limit.get()},
-                    oninput: move |v: String| limit.set(v),
-                }
+            {stop_field}
+            Space { h: "xs" }
+            Text { size: "xs", color: "dimmed",
+                "Up to and including the chapter or scene you choose, and all inside it. What you add before it is shown too."
             }
             Space { h: "md" }
             button {
@@ -356,7 +549,7 @@ fn render_fields(
 // ── The list ─────────────────────────────────────────────────────────────────
 
 /// What manuscript `root`'s top-level parts are called, which is what a limit counts.
-fn unit_of(store: AppStore, root: &str) -> String {
+pub(super) fn unit_of(store: AppStore, root: &str) -> String {
     store.binder.with(|b| binder_model::link_unit(b.as_ref().and_then(|v| v.meta_of(root))))
 }
 
@@ -403,7 +596,13 @@ pub(super) fn render_list(
                 div { class: "beta-links-error", role: "alert", {move || error().unwrap_or_default()} }
             }
             if shown.get().is_empty() {
-                div { class: "beta-links-none", "No beta reader links yet." }
+                div { class: "beta-links-none",
+                    {move || if state.beta_links_unknown.get() {
+                        "Beta reader links and feedback are kept on the server, and could not be fetched."
+                    } else {
+                        "No beta reader links yet."
+                    }}
+                }
             }
             div { class: "beta-link-list",
                 for id in shown.get() {
@@ -434,8 +633,9 @@ fn render_card(
         link.get().filter(|_| name_manuscript).and_then(|l| manuscript_of_link(store, &l))
     });
     let access = move || {
-        link.get().map(|l| binder_model::link_access(l.max_chapter_index, &unit_of_link(store, &l))).unwrap_or_default()
+        link.get().map(|l| binder_model::link_access(&l, &unit_of_link(store, &l))).unwrap_or_default()
     };
+    let gone = move || link.get().and_then(|l| binder_model::link_gone(&l));
     // The day: "2026-12-24 01:05:04" says more than a card has room for.
     let created = move || {
         let at = link.get().map(|l| l.created_at).unwrap_or_default();
@@ -471,7 +671,7 @@ fn render_card(
                         aria-label: {move || format!("Edit the link for {}", name())},
                         onclick: move || {
                             if let Some(link) = link.get() {
-                                open_edit(state, link);
+                                open_edit(state, store, link);
                             }
                         },
                         {render_tabler_icon(__scope, TablerIcon::Pencil, TablerIconStyle::Outline)}
@@ -527,6 +727,9 @@ fn render_card(
                     div { class: "beta-link-url", {move || by_hand()} }
                 }
             }
+            if gone().is_some() {
+                div { class: "beta-link-gone", role: "note", {move || gone().unwrap_or_default()} }
+            }
             div { class: "beta-link-meta",
                 if manuscript.get().is_some() {
                     span { class: "beta-link-ms",
@@ -571,6 +774,7 @@ fn toggle_active(state: BookState, id: String, currently: bool) {
     let req = UpdateBetaLinkRequest {
         reader_name: None,
         max_chapter_index: None,
+        limit_node: None,
         active: Some(!currently),
         pinned_commit: None,
         username: None,
@@ -632,15 +836,7 @@ fn copy(state: BookState, id: String, token: &str) {
 // ── The manuscript's Settings ────────────────────────────────────────────────
 
 fn defaults_of(store: AppStore, root: &str) -> LinkDefaults {
-    store.binder.with(|b| b.as_ref().and_then(|v| v.link_defaults.get(root).copied()).unwrap_or_default())
-}
-
-/// The limit being typed as the start of new links, for the manuscript it was typed on.
-#[derive(Clone, Debug, PartialEq)]
-struct Draft {
-    root: String,
-    text: String,
-    error: Option<&'static str>,
+    store.binder.with(|b| b.as_ref().and_then(|v| v.link_defaults.get(root).cloned()).unwrap_or_default())
 }
 
 /// The **Beta readers** group of the open manuscript's Settings: its links, and what a new
@@ -648,28 +844,37 @@ struct Draft {
 pub(super) fn render_group(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     let root = move || open_ms::current(state, store);
     let defaults = move || root().map(|root| defaults_of(store, &root)).unwrap_or_default();
-    let units = move || binder_model::plural(&root().map_or_else(|| binder_model::link_unit(None), |r| unit_of(store, &r)));
-    let write = move |root: &str, change: &dyn Fn(&mut LinkDefaults)| {
+    let write = move |root: &str, change: &dyn Fn(&Tree, &mut LinkDefaults)| {
         crate::local_project::change_link_defaults(&state.bid_signal.get(), root, change)
     };
-    // The limit, written on Enter or on leaving the field.
-    let draft = Signal::new(None::<Draft>);
-    let mine = move || draft.get().filter(|d| root().as_deref() == Some(d.root.as_str()));
-    let limit = move || match mine() {
-        Some(d) => d.text,
-        None => defaults().limit.map(|n| n.to_string()).unwrap_or_default(),
+    let stop = move || {
+        let root = root().unwrap_or_default();
+        store.binder.with(|b| start_of(b.as_ref(), &root, &defaults_of(store, &root).limit))
     };
-    let error = move || mine().and_then(|d| d.error);
-    let save_limit = move || {
-        let Some(d) = untracked(|| draft.get()) else { return };
-        match parse_limit(&d.text) {
-            Ok(limit) => {
-                write(&d.root, &|defaults| defaults.limit = limit);
-                draft.set(None);
-            }
-            Err(why) => draft.set(Some(Draft { error: Some(why), ..d })),
-        }
-    };
+    let stop_field = link_stop::render(
+        __scope,
+        StopPicker::new(),
+        "link-default-stop",
+        "New links let the reader read",
+        move || {
+            let root = root().unwrap_or_default();
+            store.binder.with(|b| said(b.as_ref(), &root, &stop(), &Copied::Coming, None))
+        },
+        stop,
+        move || Stops { rows: store.binder.with(|b| b.as_ref().map(|v| v.stops(&root().unwrap_or_default())).unwrap_or_default()), note: None },
+        move |to| {
+            let Some(root) = untracked(root) else { return };
+            write(&root, &|tree, defaults| match &to {
+                LinkStop::All => defaults.limit = StartLimit::All,
+                LinkStop::UpTo(node) => {
+                    let limit = Limit::UpTo(UpTo { node: node.clone(), before: Vec::new() });
+                    let beside = count_beside(count_within(&places(tree, &root), &limit));
+                    defaults.limit = StartLimit::UpTo { node: node.clone(), beside };
+                }
+                LinkStop::First(_) | LinkStop::Ask => {}
+            });
+        },
+    );
     rsx! {
         div { class: "mv-group", id: "ms-beta-readers",
             h4 { class: "mv-group-title", "Beta readers" }
@@ -689,34 +894,7 @@ pub(super) fn render_group(__scope: &mut RenderScope, state: BookState, store: A
             div { class: "mv-section", id: "link-defaults",
                 div { class: "mv-label", "New links start with" }
                 div { class: "mv-links-start",
-                    label { class: "mv-goal-field",
-                        span { {move || format!("Max {}", units())} }
-                        input {
-                            id: "link-default-limit",
-                            class: "mv-input",
-                            inputmode: "numeric",
-                            maxlength: "6",
-                            placeholder: "All",
-                            value: {move || limit()},
-                            oninput: move |text: String| {
-                                if let Some(root) = untracked(root) {
-                                    draft.set(Some(Draft { root, text, error: None }));
-                                }
-                            },
-                            onkeydown: move |e: &KeyEventData| match e.key.as_str() {
-                                "Enter" => {
-                                    save_limit();
-                                    true
-                                }
-                                "Escape" if draft.get().is_some() => {
-                                    draft.set(None);
-                                    true
-                                }
-                                _ => false,
-                            },
-                            onblur: move || save_limit(),
-                        }
-                    }
+                    {stop_field}
                     div { class: "mv-radio", id: "link-default-pinned", role: "radiogroup", aria-label: "Which version new links show",
                         for (pinned, label) in [(false, "Live"), (true, "Pinned")] {
                             button {
@@ -726,7 +904,7 @@ pub(super) fn render_group(__scope: &mut RenderScope, state: BookState, store: A
                                 aria-checked: {move || if defaults().pinned == pinned { "true" } else { "false" }},
                                 onclick: move || {
                                     if let Some(root) = root() {
-                                        write(&root, &|defaults| defaults.pinned = pinned);
+                                        write(&root, &|_, defaults| defaults.pinned = pinned);
                                     }
                                 },
                                 {label}
@@ -734,8 +912,10 @@ pub(super) fn render_group(__scope: &mut RenderScope, state: BookState, store: A
                         }
                     }
                 }
-                if error().is_some() {
-                    div { class: "mv-hint", id: "link-default-error", role: "alert", {move || error().unwrap_or_default()} }
+                if stop() == LinkStop::Ask {
+                    div { class: "mv-hint", id: "link-default-gone", role: "note",
+                        "The chapter new links stopped at is not in this manuscript any more. Until you choose again, each new link asks."
+                    }
                 }
                 div { class: "mv-help",
                     "Live follows your edits; pinned keeps the version the link was made from. You can change both for each link, and links already made stay as they are."
@@ -748,6 +928,7 @@ pub(super) fn render_group(__scope: &mut RenderScope, state: BookState, store: A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plotweb_common::LinkLimit;
 
     #[test]
     fn a_reader_link_is_on_a_server_someone_else_can_reach() {
@@ -760,16 +941,41 @@ mod tests {
         }
     }
 
+    fn link(limit: Option<LinkLimit>, max_chapter_index: Option<i64>) -> BetaReaderLink {
+        BetaReaderLink { limit, max_chapter_index, ..Default::default() }
+    }
+
     #[test]
-    fn a_limit_is_shown_from_one_and_stored_from_nought() {
-        assert_eq!(limit_field(None), "");
-        assert_eq!(limit_field(Some(2)), "3");
-        assert_eq!(limit_typed("3", None), Ok(Some(2)));
-        assert_eq!(limit_typed("", Some(2)), Ok(None));
-        // Never read as "all": the reader would see more than was meant.
-        assert!(limit_typed("0", None).is_err());
-        assert!(limit_typed("thre", Some(2)).is_err());
-        // A link's own odd limit does not stand in the way of its other fields.
-        assert_eq!(limit_typed("0", Some(-1)), Ok(Some(-1)));
+    fn a_links_stop_is_said_and_sent() {
+        let up_to = |id: &str| LinkStop::UpTo(id.into());
+        let of = |node: Option<&str>, after: Option<&str>, gone: Option<&str>| {
+            Some(LinkLimit { node: node.map(Into::into), after: after.map(Into::into), gone: gone.map(Into::into) })
+        };
+        for (l, stop, words) in [
+            (link(None, None), LinkStop::All, "Whole manuscript"),
+            (link(None, Some(2)), LinkStop::First(2), "Up to chapter 3"),
+            (link(None, Some(-1)), LinkStop::First(-1), "Nothing"),
+            (link(of(None, Some("Flood"), None), Some(2)), LinkStop::First(2), "Up to Flood"),
+            (link(of(Some("n"), Some("Flood"), None), Some(2)), up_to("n"), "Up to Flood"),
+            (link(of(Some("n"), Some("Ebb"), Some("Flood")), Some(1)), up_to("n"), "Flood (not in the manuscript any more)"),
+        ] {
+            assert_eq!(stop_of(&l), stop);
+            assert_eq!(said(None, "b", &stop, &Copied::Coming, Some(&l)), words);
+        }
+        let copy = Copied::Here(vec![StopRow { id: "x".into(), numeral: None, title: "Ebb".into(), depth: 1 }]);
+        assert_eq!(said(None, "b", &up_to("x"), &copy, None), "Up to Ebb");
+        assert_eq!(asked(None, "b", &LinkStop::All), Ok((None, None)));
+        assert_eq!(asked(None, "b", &LinkStop::First(2)), Ok((None, Some(2))));
+        // With nothing to count by, an older server is given nothing to show.
+        assert_eq!(asked(None, "b", &up_to("x")), Ok((Some("x".into()), Some(-1))));
+        assert!(asked(None, "b", &LinkStop::Ask).is_err());
+    }
+
+    #[test]
+    fn a_new_link_asks_when_what_it_starts_from_is_gone() {
+        let gone = StartLimit::UpTo { node: "x".into(), beside: 2 };
+        assert_eq!(start_of(Some(&BinderView::default()), "b", &gone), LinkStop::Ask);
+        assert_eq!(start_of(None, "b", &StartLimit::First(3)), LinkStop::First(2));
+        assert_eq!(start_of(None, "b", &StartLimit::All), LinkStop::All);
     }
 }

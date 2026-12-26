@@ -28,7 +28,7 @@ if [[ -n "${PLOTWEB_E2E_PERF:-}" ]]; then
 fi
 NEWER=""
 if [[ -f "plotweb-web/${DIST}/index.html" ]]; then
-  NEWER="$(find plotweb-web/src plotweb-web/index.html plotweb-web/Cargo.toml \
+  NEWER="$(find plotweb-web/src plotweb-web/index.html plotweb-web/sw.js plotweb-web/Cargo.toml \
     crates -newer "plotweb-web/${DIST}/index.html" -print -quit 2>/dev/null || true)"
 fi
 if [[ ! -f "plotweb-web/${DIST}/index.html" || -n "$NEWER" ]]; then

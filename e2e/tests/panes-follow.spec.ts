@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 import { createNote, serverNotes } from "./helpers";
-import { chrome, menu, row } from "./binder-helpers";
+import { menu, row } from "./binder-helpers";
 import {
   clickRow,
   crumbOf,
@@ -233,7 +233,6 @@ test("a pane following Setting: changed with the scene, its note trashed, and re
   await clickRow(page, "Harbour");
   await shows(page, 1, "Quay");
 
-  await chrome(page);
   await menu(page, "Quay", "Delete");
   await expect(pane(page, 1).locator(".pane-empty")).toContainText("“Quay” is in the trash.");
   await expect(badge(page, 1)).toHaveText("setting of Harbour: Quay (in the trash)");

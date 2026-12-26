@@ -53,6 +53,8 @@ pub(in crate::pages::book) struct PaneState {
     /// The pane's prose editor (rinch-editor-view), made once with the pane and reused
     /// for every node it opens, as the page's two editors were.
     pub handle: Signal<EditorHandle>,
+    /// That editor's spellcheck switch (`book_page` sets it by the pane's manuscript).
+    pub spell: Signal<crate::spell::plugin::Switch>,
     /// Which tools the surface wears: the mode of the node it last opened.
     pub mode: Signal<Mode>,
     /// The node whose text the editor model holds. `None` during the fetch window of a
@@ -149,10 +151,12 @@ impl PartialEq for PaneState {
 impl PaneState {
     /// A new pane `id` showing the manuscript view, with a fresh editor.
     pub fn new(id: PaneId, manuscript: Signal<Option<String>>) -> Self {
+        let (handle, spell) = spellchecked_editor(id);
         PaneState {
             id,
             view: Signal::new(BookPane::Chapters),
-            handle: Signal::new(spellchecked_editor(id)),
+            handle: Signal::new(handle),
+            spell: Signal::new(spell),
             mode: Signal::new(Mode::Scene),
             loaded: Signal::new(None),
             dirty: Signal::new(false),
@@ -245,6 +249,7 @@ pub(super) fn model_view(state: BookState, store: AppStore, pane: &BookPane) -> 
         BookPane::Typography => View::Typography(state.typography_of.get()),
         BookPane::BetaReaders => View::BetaReaders(super::open_ms::current(state, store)),
         BookPane::Timeline => View::Timeline,
+        BookPane::Connections => View::Connections,
         BookPane::History => View::History(state.history_of.get()),
         BookPane::Calendar => View::Calendar,
         BookPane::Empty => View::Empty,
@@ -283,6 +288,10 @@ pub(super) enum Move {
 
 /// [`set_view`], saying why.
 pub(super) fn move_view(state: BookState, store: AppStore, pane: PaneState, to: BookPane, why: Move) -> Opened {
+    // Whatever was tapped for this is spent, before what it opens is under the finger.
+    if why != Move::Quiet {
+        super::tap_through::opened();
+    }
     // As `pane` has it: the manuscript, and the manuscript of a tool, are the pane's own.
     let state = state.at(pane);
     let view = model_view(state, store, &to);
@@ -480,7 +489,7 @@ pub(super) fn shown_elsewhere(state: BookState, pane: PaneState, view: &View) ->
 pub(super) fn focus(state: BookState, id: PaneId) {
     if state.layout.with(|l| l.focus) != id {
         if state.split {
-            // The chrome comes back: the author looked up from the prose.
+            // A phone's stops come back: the author looked up from the prose.
             state.editor_writing.set(false);
         }
         state.layout.update(|l| {
@@ -525,13 +534,16 @@ pub(super) fn note_open_body(store: AppStore, doc_id: String, text: String) {
 /// "Saved" is not said of an edit this device could not store and the server does not have
 /// ("not-stored", `crate::unstored::publish_not_stored`).
 ///
-/// Or unless there is no text to show ("unreadable", `crate::unreadable`).
+/// Or unless there is no text to show ("unreadable", `crate::unreadable`), or it holds a
+/// change this build cannot show and takes no typing ("not-editable").
 pub(super) fn shown_status(pane: PaneId, status: Signal<&'static str>) -> &'static str {
     let status = status.get();
     if crate::local_store::slow_to_open(pane) {
         "opening"
     } else if crate::local_store::no_text(pane) {
         "unreadable"
+    } else if crate::local_store::cannot_edit(pane) {
+        "not-editable"
     } else if status != "not-opened" && crate::local_store::could_not_open(pane) {
         "not-read"
     } else if status == "saved" && not_stored(pane) {
@@ -555,20 +567,32 @@ fn not_stored(pane: PaneId) -> bool {
 /// The save line's "not-stored" ([`shown_status`]). The banner says the rest.
 pub(super) const NOT_STORED: &str = "Not saved yet \u{2014} trying again";
 
+/// The save line's "not-editable" ([`shown_status`], `local_store::check_editable`).
+pub(super) const NOT_EDITABLE: &str = "Can\u{2019}t be edited here \u{2014} this version of PlotWeb can\u{2019}t read a \
+     newer change to it. What you wrote is kept. Update PlotWeb, then open it again.";
+
 /// The save line's "not-read" ([`shown_status`]).
 pub(super) const NOT_READ: &str =
     "This device could not open its copy, so this may be an older one. Open it again.";
 
-/// Said where `pane`'s text would be, when the server cannot read it and this device has no
-/// copy. The editor beside it is hidden ([`text_style`]): an empty page would pass for it.
+/// Why `pane` has no text to show ([`crate::unreadable::missing`]). Reactive.
+pub(super) fn missing(pane: PaneState) -> crate::unreadable::Missing {
+    crate::unreadable::missing(match pane.view.get() {
+        BookPane::Editor(id) | BookPane::NoteEditor(id) => Some(id),
+        _ => None,
+    }.as_deref())
+}
+
+/// Said where `pane`'s text would be, when the server cannot read it (or be asked for it)
+/// and this device has no copy. The editor beside it is hidden ([`text_style`]): an empty page would pass for it.
 pub(super) fn render_no_text(__scope: &mut RenderScope, pane: PaneState) -> NodeHandle {
     rsx! {
         div {
             class: "text-unreadable",
             role: "status",
             style: {move || if crate::local_store::no_text(pane.id) { "" } else { "display:none;" }},
-            div { class: "text-unreadable-title", {crate::unreadable::TITLE} }
-            div { {crate::unreadable::EXPLAINED} }
+            div { class: "text-unreadable-title", {move || missing(pane).title.to_string()} }
+            div { {move || missing(pane).explained.to_string()} }
         }
     }
 }
@@ -578,15 +602,21 @@ pub(super) fn text_style(pane: PaneId, style: &'static str) -> &'static str {
     if crate::local_store::no_text(pane) { "display:none;" } else { style }
 }
 
+/// The style of `pane`'s formatting toolbar: nothing at all while there is no text to format
+/// ([`render_no_text`]).
+pub(super) fn toolbar_style(pane: PaneId) -> &'static str {
+    if crate::local_store::no_text(pane) { "display: none;" } else { "" }
+}
+
 /// The save line's "opening" ([`shown_status`]).
 pub(super) const OPENING: &str = "Opening\u{2026}";
 
-/// The author typed: the chrome fades while they write, unless this device turned that
-/// off (`store.chrome_fade`). Not for the end of a word the page ended itself: the
-/// author has pressed something, and a phone's stops must not go from under the press.
-fn start_writing(state: BookState, store: AppStore) {
-    if store.chrome_fade.get().fades() && !super::composing::let_go() {
-        state.editor_writing.set(true);
+/// The author typed: a phone's stops make room while they write. Not for the end of a word
+/// the page ended itself: the author has pressed something, and the stops must not go from
+/// under the press.
+fn start_writing(state: BookState) {
+    if !super::composing::let_go() {
+        state.editor_writing.set_if_changed(true);
     }
 }
 
@@ -748,6 +778,7 @@ pub(super) fn install(state: BookState, store: AppStore, pane: PaneState) {
 
 fn hooks(state: BookState, store: AppStore, pane: PaneState) {
     super::recount::install(state, store, pane);
+    super::passages::install(state, pane);
     // Ctrl+B is Bold in the text and the binder elsewhere. The desktop's app-wide key
     // listener is asked before the editor's own keys and cannot see what has the keyboard;
     // this is asked before it, and only while this editor has it.
@@ -765,10 +796,10 @@ fn hooks(state: BookState, store: AppStore, pane: PaneState) {
     if rinch_core::untracked(|| store.editor_columns.get()) {
         pane.handle.get().on_key(move |key| state.live() && super::columns::key(pane.id, key));
     }
-    // Auto-save on edit, and mark the editor "writing" so the chrome collapses.
+    // Auto-save on edit, and a phone's stops out of the way.
     // Cross-platform: the editor notifies us after any local edit (typing/paste/IME/
     // commands), and deliberately not for selection-only changes or for `load_doc`, so
-    // opening a node can't re-trigger a save or a collapse.
+    // opening a node can't re-trigger a save.
     pane.handle.get().on_change(move || {
         if !state.live() {
             return;
@@ -778,7 +809,7 @@ fn hooks(state: BookState, store: AppStore, pane: PaneState) {
                 if !state.read_only.get() {
                     crate::word_goals::typed(&state.bid_signal.get(), &id, &pane.handle.get(), store);
                     schedule_scene_save(state, store, pane);
-                    start_writing(state, store);
+                    start_writing(state);
                 }
                 // An open find panel is a question about the document, so an edit is a
                 // new answer: typing (or undoing a replace) has to move the counts.

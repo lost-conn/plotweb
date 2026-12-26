@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
-import { createBetaLink } from "./helpers";
-import { chrome, menu, moveTo, row, typeTitle } from "./binder-helpers";
+import { createBetaLink, feedbackButton } from "./helpers";
+import { menu, moveTo, row, typeTitle } from "./binder-helpers";
 import { BOOK, asReader, comment, contents, novel, openContents, openPage, passage, select } from "./reader-helpers";
 
 /**
@@ -103,8 +103,8 @@ test("a comment on a line of dialogue leaves the whole chapter readable", async 
     await page.goto(`/project/${bookId}`);
     await page.locator("#binder .brow", { hasText: "Dawn" }).click({ timeout: 30_000 });
     await expect(page.locator(".editor-title-input input")).toHaveValue("Dawn");
-    await page.locator(".editor-topbar .rinch-action-icon").last().click();
-    const rail = page.locator(".editor-feedback-sidebar.visible");
+    await feedbackButton(page).click();
+    const rail = page.locator(".editor-feedback-sidebar");
     await rail.getByText("“Yes,”").first().click();
     await expect(page.locator("#editor-main .feedback-highlight")).toHaveText("“Yes,”");
     // The one the comment was left on, here too.
@@ -264,7 +264,6 @@ test("a closed reader leaves nothing behind that selecting text can trip over", 
   await page.locator(".shelf .bk", { hasText: BOOK }).first().click();
   await page.locator("#binder .brow", { hasText: "Dusk" }).click({ timeout: 30_000 });
   await page.locator("#editor-main [data-pm-editor]").getByText("The dusk boat").dblclick();
-  await chrome(page);
   await row(page, "Dusk").hover();
   await row(page, "Dusk").locator(".bprev").click();
   await openPage(page, "One");

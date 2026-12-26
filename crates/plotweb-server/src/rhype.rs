@@ -97,6 +97,8 @@ enum Out {
 #[derive(Clone)]
 pub struct RhypeStore {
     db: Arc<Database>,
+    /// Test only ([`Self::fail_queries`]).
+    failing: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl RhypeStore {
@@ -111,7 +113,7 @@ impl RhypeStore {
         let schema = parse_schema(sdl)
             .map_err(|e| RhypeError::Open(format!("schema parse: {e}")))?;
         let db = Database::open(schema, data_dir).map_err(|e| RhypeError::Open(e.to_string()))?;
-        Ok(Self { db })
+        Ok(Self { db, failing: Arc::default() })
     }
 
     /// Open using `RHYPEDB_DATA_DIR` (default `data/rhypedb`).
@@ -120,8 +122,18 @@ impl RhypeStore {
         Self::open(dir)
     }
 
+    /// For tests of what a failed query leaves behind: until the next call, every query
+    /// that contains `text` fails without running. `None` ends it.
+    #[doc(hidden)]
+    pub fn fail_queries(&self, text: Option<&str>) {
+        *self.failing.write().unwrap() = text.map(str::to_string);
+    }
+
     /// Parse + execute a query string on the blocking pool (the engine is sync).
     async fn run(&self, query: String) -> RhypeResult<Out> {
+        if self.failing.read().unwrap().as_ref().is_some_and(|text| query.contains(text)) {
+            return Err(RhypeError::Engine("failed for a test".into()));
+        }
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
             let q = parse_query(&query).map_err(|e| RhypeError::Query(e.to_string()))?;

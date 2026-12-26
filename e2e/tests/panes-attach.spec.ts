@@ -1,6 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
 import { serverNotes, unsentLabels } from "./helpers";
-import { chrome } from "./binder-helpers";
 import {
   clickRow,
   closePane,
@@ -135,7 +134,6 @@ for (const leaves of ["closed", "given another scene"] as const) {
     await typeNow(page, 1, " During it.");
     // The other pane takes typing all the while, and keeps it to itself.
     await typeNow(page, 0, " Beside it.");
-    await chrome(page);
     if (leaves === "closed") {
       await closePane(page, 1);
       await paneCount(page, 1);
@@ -200,7 +198,6 @@ test("typing in a follow pane whose new note is still being attached pins it the
   await held(page);
   await typeNow(page, 1, " During it.");
   await expect(pane(page, 1).locator(".pane-badge.is-follow")).toHaveCount(0);
-  await chrome(page);
   await crumbOf(page, 0).click();
   await clickRow(page, "Harbour");
   await expect(editorOf(page, 0)).toContainText("Harbour text.");
@@ -350,7 +347,6 @@ test("another project opened with three panes typed in and one still being attac
   await typeNow(page, 0, " Harbour left.");
   await typeNow(page, 1, " Ford left.");
   await typeNow(page, 2, "Tomas left.");
-  await chrome(page);
   await page.locator('[data-tip="All projects"]:visible').first().click();
   await expect(page).toHaveURL(/\/$/);
   await page.getByText("Next one", { exact: true }).first().click();

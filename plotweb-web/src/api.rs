@@ -12,7 +12,9 @@
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use rinch_http::{fetch, HttpError, Request, Response};
+#[cfg(target_arch = "wasm32")]
+use rinch_http::fetch;
+use rinch_http::{HttpError, Request, Response};
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -27,11 +29,45 @@ pub struct ApiError {
 /// counts it as saved on this device rather than failed.
 pub const HELD_MESSAGE: &str = "This project needs a newer PlotWeb. Update to keep syncing.";
 
+/// What a request that got no answer says, wherever it is shown.
+pub const NOT_REACHED: &str = "PlotWeb could not be reached. Check your connection and try again.";
+/// The same for a change the server was asked for and that was given up on: it may have
+/// been made all the same, so nobody may say that it was not.
+pub const NOT_ANSWERED: &str = "PlotWeb did not answer in time, so this may have been done all the same. Check before trying again.";
+/// The same for one the server, or something before it, could not answer properly.
+const IN_TROUBLE: &str = "PlotWeb is not answering properly just now. Try again in a moment.";
+
 impl ApiError {
     /// Whether this is the 426 hold ([`HELD_MESSAGE`]).
     pub fn is_held(&self) -> bool {
         self.message == HELD_MESSAGE
     }
+
+    /// Whether what was asked for may have been done all the same ([`NOT_ANSWERED`]).
+    pub fn is_unsure(&self) -> bool {
+        self.message == NOT_ANSWERED
+    }
+
+    /// What to show for a change that failed: `not_done` ("“X” was not deleted.") and why,
+    /// or without it when nobody knows that.
+    pub fn after(&self, not_done: &str) -> String {
+        if self.is_unsure() { self.message.clone() } else { format!("{not_done} {}", self.message) }
+    }
+}
+
+/// What a request given up on fails with, on web ([`patient`]).
+#[cfg(target_arch = "wasm32")]
+const GAVE_UP: &str = "the server did not answer in time";
+
+/// Whether `e` is a request given up on once it was with the server, or on its way there:
+/// what it asked for may have been done.
+fn gave_up(e: &HttpError) -> bool {
+    let (HttpError::Network(why) | HttpError::Body(why)) = e else { return false };
+    #[cfg(target_arch = "wasm32")]
+    return why == GAVE_UP;
+    // ureq's words. (Never reached: it was neither looked up nor connected to.)
+    #[cfg(not(target_arch = "wasm32"))]
+    return why.strip_prefix("timeout: ").is_some_and(|phase| phase != "connect" && phase != "resolve");
 }
 
 /// The book a REST path is about (`/api/books/{id}[/…]`).
@@ -105,17 +141,65 @@ pub fn server_origin() -> String {
 /// server can record the device and gate sync by schema. Every request built in this
 /// module goes through here; requests to anyone else (Google Fonts) must not.
 fn ours(req: Request) -> Request {
-    req.header(plotweb_common::client::CLIENT_HEADER, crate::client_id::header_value())
+    let req = req.header(plotweb_common::client::CLIENT_HEADER, crate::client_id::header_value());
+    // Desktop: the session kept from the last launch, which the cookie jar does not have.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(cookie) = crate::kept_session::cookie_to_send() {
+        return req.header("Cookie", cookie);
+    }
+    req
+}
+
+/// Desktop: `rinch_http::fetch`, for a request to our server ([`ours`]). A session cookie its
+/// answer sets goes into the app's cookie jar, and `kept_session` hears of it.
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch(req: Request, on_done: impl FnOnce(Result<Response, HttpError>) + 'static) {
+    rinch_http::fetch(req, move |res| {
+        if let Ok(res) = &res {
+            if let Some(set) = res.header("set-cookie") {
+                crate::kept_session::heard(set);
+            }
+            crate::pictures::server_answered();
+        }
+        on_done(res)
+    });
+}
+
+/// Desktop: a picture of our server's at `path` (`/api/…`), waited for on this thread, one
+/// of rinch's that load pictures (`crate::pictures`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fetch_picture(path: &str) -> Result<Response, HttpError> {
+    let res = rinch_http::fetch_blocking(ours(Request::get(full_url(path))))?;
+    if let Some(set) = res.header("set-cookie").map(str::to_string) {
+        // What is kept is written on the main thread only.
+        rinch_core::run_on_main_thread(move || crate::kept_session::heard(&set));
+    }
+    Ok(res)
+}
+
+/// The session is over, or the author left it: desktop, the app holds it no more. (A
+/// browser's cookie is the server's to remove.)
+pub(crate) fn let_session_go() {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::kept_session::let_go();
+}
+
+/// What a request asked for: its url, and whether it changes something there.
+struct Asked {
+    url: String,
+    change: bool,
 }
 
 /// Turn a raw [`rinch_http`] result into the deserialized `T` or an [`ApiError`].
 ///
 /// Runs inside the fetch callback (on the UI thread). A 4xx/5xx response carries
 /// its body, so we surface the server's `{ "error": ... }` message when present.
-fn parse<T: DeserializeOwned>(url: &str, result: Result<Response, HttpError>) -> Result<T, ApiError> {
-    let resp = result.map_err(|e| ApiError {
-        status: 0,
-        message: e.to_string(),
+fn parse<T: DeserializeOwned>(asked: &Asked, result: Result<Response, HttpError>) -> Result<T, ApiError> {
+    let Asked { url, change } = asked;
+    let resp = result.map_err(|e| {
+        log::info!("{url}: {e}");
+        let message = if *change && gave_up(&e) { NOT_ANSWERED } else { NOT_REACHED };
+        ApiError { status: 0, message: message.to_string() }
     })?;
     let status = resp.status;
     let text = resp.text();
@@ -129,27 +213,44 @@ fn parse<T: DeserializeOwned>(url: &str, result: Result<Response, HttpError>) ->
         if let Ok(err) = serde_json::from_str::<plotweb_common::ApiError>(&text) {
             return Err(ApiError { status, message: err.error });
         }
+        if status >= 500 {
+            // A proxy's page, or an error the server did not word.
+            log::warn!("{url}: HTTP {status}");
+            return Err(ApiError { status, message: IN_TROUBLE.to_string() });
+        }
         return Err(ApiError {
             status,
             message: format!("HTTP {}: {}", status, text),
         });
     }
 
-    serde_json::from_str(&text).map_err(|e| ApiError {
-        status: 0,
-        message: format!(
-            "JSON parse error: {} (body: {})",
-            e,
-            text.get(..200).unwrap_or(&text)
-        ),
+    serde_json::from_str(&text).map_err(|e| {
+        log::warn!("{url}: the answer does not read: {e}");
+        ApiError { status: 0, message: NOT_REACHED.to_string() }
     })
 }
 
+// Each of these is given up on when nothing comes ([`fetch_patiently`]): a failure with
+// status 0. None is ever asked again from here, so a change is made once at most for each
+// call; who calls again for a change must be sure it may be made twice.
+
 /// `GET url`, deserializing the JSON body into `T`.
+///
+/// A project's, while the server has not said who is signed in ([`crate::session`]), fails
+/// as when nothing answers, and at once: this device's copy is shown for it, which must not
+/// wait for a connection that hangs.
 pub fn get<T: DeserializeOwned + 'static>(url: &str, on_done: impl ApiCallback<T>) {
+    if book_of(url).is_some() && crate::session::unconfirmed() {
+        rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(0, move || {
+                on_done(Err(ApiError { status: 0, message: NOT_REACHED.to_string() }))
+            })
+        });
+        return;
+    }
     let req = ours(Request::get(&full_url(url))).header("Content-Type", "application/json");
-    let url = url.to_string();
-    fetch(req, move |res| on_done(parse::<T>(&url, res)));
+    let asked = Asked { url: url.to_string(), change: false };
+    fetch_patiently(req, move |res| on_done(parse::<T>(&asked, res)));
 }
 
 /// `POST url` with a JSON `body`, deserializing the JSON response into `T`.
@@ -162,8 +263,8 @@ pub fn post<B: Serialize, T: DeserializeOwned + 'static>(
     let req = ours(Request::post(&full_url(url)))
         .header("Content-Type", "application/json")
         .body_str(&json);
-    let url = url.to_string();
-    fetch(req, move |res| on_done(parse::<T>(&url, res)));
+    let asked = Asked { url: url.to_string(), change: true };
+    fetch_patiently(req, move |res| on_done(parse::<T>(&asked, res)));
 }
 
 /// `POST url` like [`post`], also handing over an error reply's JSON body: a reply that
@@ -178,14 +279,14 @@ pub fn post_keeping_error_body<B: Serialize, T: DeserializeOwned + 'static>(
     let req = ours(Request::post(&full_url(url)))
         .header("Content-Type", "application/json")
         .body_str(&json);
-    let url = url.to_string();
-    fetch(req, move |res| {
+    let asked = Asked { url: url.to_string(), change: true };
+    fetch_patiently(req, move |res| {
         let error_body = res
             .as_ref()
             .ok()
             .filter(|r| r.status >= 400)
             .and_then(|r| serde_json::from_str::<serde_json::Value>(&r.text()).ok());
-        on_done(parse::<T>(&url, res), error_body)
+        on_done(parse::<T>(&asked, res), error_body)
     });
 }
 
@@ -199,8 +300,43 @@ pub fn put<B: Serialize, T: DeserializeOwned + 'static>(
     let req = ours(Request::put(&full_url(url)))
         .header("Content-Type", "application/json")
         .body_str(&json);
-    let url = url.to_string();
-    fetch(req, move |res| on_done(parse::<T>(&url, res)));
+    let asked = Asked { url: url.to_string(), change: true };
+    fetch_patiently(req, move |res| on_done(parse::<T>(&asked, res)));
+}
+
+/// How long a text this device holds is waited for from the server.
+const TEXT_PATIENCE_MS: u32 = 4_000;
+
+/// [`get`] for the text of body `doc`: if the server is silent for a few seconds and this
+/// device stores that body, it fails as when nothing answers, so that the stored text is
+/// opened. What the server has comes by sync. `None`: only the server can have it.
+pub fn get_text<T: DeserializeOwned + 'static>(url: &str, doc: Option<String>, on_done: impl ApiCallback<T>) {
+    let Some(doc) = doc else { return get(url, on_done) };
+    let once = std::rc::Rc::new(std::cell::RefCell::new(Some(on_done)));
+    let answered = once.clone();
+    get(url, move |result| {
+        let done = answered.borrow_mut().take();
+        if let Some(done) = done {
+            done(result);
+        }
+    });
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(TEXT_PATIENCE_MS, move || {
+            if once.borrow().is_none() {
+                return;
+            }
+            crate::local_store::spawn(async move {
+                if !matches!(crate::local_store::stored_body_content(&doc).await, Ok(Some(_))) {
+                    return;
+                }
+                let done = once.borrow_mut().take();
+                if let Some(done) = done {
+                    log::info!("{doc}: no answer yet; opening this device's copy");
+                    done(Err(ApiError { status: 0, message: NOT_REACHED.to_string() }));
+                }
+            });
+        })
+    });
 }
 
 // ── Custom dictionary ────────────────────────────────────────────────────────
@@ -239,14 +375,14 @@ pub struct BinError {
 //
 // The sync engine runs one exchange of a document at a time and waits for its answer, so a
 // request that never gets one (a connection that died without a word, a server that hangs)
-// would stop that document for the rest of the session with nothing having failed. The
-// document requests below ([`get_bytes`], [`get_canonical`], [`post_bytes`]) therefore give
-// up, and answer as when offline (status 0).
+// would stop that document for the rest of the session with nothing having failed; and a
+// page waiting for one would wait for good. Every request made in this module (but the
+// files a browser sends and saves by itself, `web_files`) therefore gives up, and answers as
+// when offline (status 0).
 //
 // - **Web**: the browser has no useful limit of its own. The fetch is aborted, so its
 //   connection is let go and no late answer can arrive.
-// - **Desktop**: rinch's client gives up by itself, 60 s after the request began whatever
-//   its size.
+// - **Desktop**: rinch's client gives up by itself, after a minute.
 
 /// How long the server may stay silent: well past what a busy one takes, and past the
 /// other requests of a page full of images going first on a phone's connection.
@@ -374,7 +510,7 @@ mod patient {
             }
         });
         match result {
-            Err(_) if watch.gave_up.get() => Err(HttpError::Network("the server did not answer in time".into())),
+            Err(_) if watch.gave_up.get() => Err(HttpError::Network(super::GAVE_UP.into())),
             result => result,
         }
     }
@@ -432,6 +568,30 @@ mod patient {
 #[cfg(test)]
 mod patience_tests {
     use super::*;
+
+    /// What may have been done is never said to have failed, and nothing else reads so.
+    #[test]
+    fn a_change_given_up_on_is_not_said_to_have_failed() {
+        let said = |change, e: &str| {
+            let asked = Asked { url: "/api/books".into(), change };
+            let e = parse::<serde_json::Value>(&asked, Err(HttpError::Network(e.into()))).unwrap_err();
+            assert_eq!(e.status, 0);
+            e
+        };
+        for late in ["timeout: per read", "timeout: per write", "timeout: global"] {
+            let e = said(true, late);
+            assert!(e.is_unsure(), "{late}");
+            assert!(!e.after("The book was not created.").contains("not created"));
+            assert!(!said(false, late).is_unsure(), "reading changes nothing");
+        }
+        for never in ["timeout: connect", "timeout: resolve", "io: Connection refused"] {
+            let e = said(true, never);
+            assert_eq!(e.after("The book was not created."), format!("The book was not created. {NOT_REACHED}"));
+        }
+        // The words rinch passes on are ureq's; were they others, a change given up on
+        // would be said to have failed.
+        assert!(gave_up(&HttpError::Body("timeout: per read".into())));
+    }
 
     #[test]
     fn a_long_body_and_a_slow_connection_are_given_more_time() {
@@ -556,8 +716,8 @@ pub fn post_bytes(
 /// `DELETE url`, deserializing the JSON response into `T`.
 pub fn delete_req<T: DeserializeOwned + 'static>(url: &str, on_done: impl ApiCallback<T>) {
     let req = ours(Request::delete(&full_url(url))).header("Content-Type", "application/json");
-    let url = url.to_string();
-    fetch(req, move |res| on_done(parse::<T>(&url, res)));
+    let asked = Asked { url: url.to_string(), change: true };
+    fetch_patiently(req, move |res| on_done(parse::<T>(&asked, res)));
 }
 
 /// Save a file our server makes (`GET url`) where the reader keeps downloads: the browser's
@@ -845,9 +1005,9 @@ mod web_files {
         let window = web_sys::window().unwrap();
         let resp_value = JsFuture::from(window.fetch_with_request(&request))
             .await
-            .map_err(|e| ApiError {
-                status: 0,
-                message: format!("{:?}", e),
+            .map_err(|e| {
+                log::info!("{url}: {e:?}");
+                ApiError { status: 0, message: super::NOT_REACHED.to_string() }
             })?;
         let resp: Response = resp_value.dyn_into().map_err(|_| ApiError {
             status: 0,

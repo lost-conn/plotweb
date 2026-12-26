@@ -2036,6 +2036,7 @@ version = "0.1.0"
 dependencies = [
  "automerge",
  "plotweb-common",
+ "plotweb-text",
  "proptest",
  "rinch-editor-collab",
  "rinch-editor-core",
@@ -2054,6 +2055,7 @@ dependencies = [
  "epub-builder",
  "html-escape",
  "plotweb-common",
+ "plotweb-text",
  "pulldown-cmark 0.13.4",
  "quick-xml 0.37.5",
  "rinch-editor-core",
@@ -2082,6 +2084,7 @@ dependencies = [
 name = "plotweb-import"
 version = "0.1.0"
 dependencies = [
+ "plotweb-text",
  "quick-xml 0.37.5",
  "rinch-editor-core",
  "serde_json",
@@ -2117,6 +2120,7 @@ dependencies = [
  "rhypedb-schema",
  "rinch-storage",
  "rmcp",
+ "rmp-serde",
  "schemars",
  "serde",
  "serde_json",
@@ -2131,6 +2135,15 @@ dependencies = [
  "uuid",
  "yrs",
  "zip 2.4.2",
+]
+
+[[package]]
+name = "plotweb-text"
+version = "0.1.0"
+dependencies = [
+ "plotweb-common",
+ "rinch-editor-core",
+ "serde_json",
 ]
 
 [[package]]
@@ -2587,7 +2600,7 @@ dependencies = [
 [[package]]
 name = "rinch-core"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=3e1caf0#3e1caf05501254f4300af28fd7ab4840b322dc65"
+source = "git+https://github.com/lost-conn/rinch?rev=b363a63#b363a638a12a9fd3e3ac54e73dadc567c980583c"
 dependencies = [
  "thiserror 1.0.69",
  "tracing",
@@ -2597,7 +2610,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-collab"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=3e1caf0#3e1caf05501254f4300af28fd7ab4840b322dc65"
+source = "git+https://github.com/lost-conn/rinch?rev=b363a63#b363a638a12a9fd3e3ac54e73dadc567c980583c"
 dependencies = [
  "rinch-editor-core",
  "thiserror 1.0.69",
@@ -2607,7 +2620,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-core"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=3e1caf0#3e1caf05501254f4300af28fd7ab4840b322dc65"
+source = "git+https://github.com/lost-conn/rinch?rev=b363a63#b363a638a12a9fd3e3ac54e73dadc567c980583c"
 dependencies = [
  "pulldown-cmark 0.12.2",
  "regex",
@@ -2620,7 +2633,7 @@ dependencies = [
 [[package]]
 name = "rinch-storage"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=3e1caf0#3e1caf05501254f4300af28fd7ab4840b322dc65"
+source = "git+https://github.com/lost-conn/rinch?rev=b363a63#b363a638a12a9fd3e3ac54e73dadc567c980583c"
 dependencies = [
  "dirs",
  "js-sys",
@@ -2632,7 +2645,7 @@ dependencies = [
 [[package]]
 name = "rinch-words"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=3e1caf0#3e1caf05501254f4300af28fd7ab4840b322dc65"
+source = "git+https://github.com/lost-conn/rinch?rev=b363a63#b363a638a12a9fd3e3ac54e73dadc567c980583c"
 dependencies = [
  "regex",
  "unicode-segmentation",

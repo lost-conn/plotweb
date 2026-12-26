@@ -42,10 +42,6 @@ test("editor: rapid chapter switching never mixes chapter bodies", async ({ page
 
   await openChapter(page, "Alpha");
   await typeInEditor(page, ALPHA);
-  // The chrome-collapse (sidebar hidden at zero width while `is-writing`, no
-  // idle timer to bring it back) means the next sidebar click has to ask for
-  // the chrome back first, the same way an author reaching for the mouse would.
-  await returnChrome(page);
   await openChapter(page, "Beta");
   await typeInEditor(page, BETA);
   await returnChrome(page);

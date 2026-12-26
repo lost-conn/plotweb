@@ -52,7 +52,7 @@ fn timeline_place() -> Option<f64> {
 
 /// Run `f` once laid out, and again once a page switch has surely landed, while the
 /// book page is still the one open.
-fn twice(state: BookState, f: impl Fn() + Clone + 'static) {
+pub(super) fn twice(state: BookState, f: impl Fn() + Clone + 'static) {
     for delay in [0, 250] {
         let f = f.clone();
         rinch_core::reactive::unowned(|| {
@@ -284,7 +284,7 @@ pub(super) fn back_to_scene(state: BookState, store: AppStore) {
     let Some((scene, top)) = pane.timeline_back.get() else { return };
     pane.timeline_back.set(None);
     super::scene_card::return_to_scene(state, store, &scene, top);
-    super::scene_card::focus_when(state);
+    super::scene_card::focus_when(state, store);
 }
 
 /// The scenes a time may be placed against besides `notes`

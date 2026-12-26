@@ -360,6 +360,47 @@ pub fn enter_user(user_id: String, books: Vec<Book>, store: AppStore) {
     });
 }
 
+/// The server cannot be asked for the list: show the one this device holds. `done` hears
+/// whether there was one. Nothing is built where there is none (an empty list made here
+/// would be a document of its own), and nothing is taken for the server's word: no entry is
+/// hidden, and [`enter_user`] starts afresh once it answers.
+pub(crate) fn enter_offline(user_id: String, store: AppStore, done: impl FnOnce(bool) + 'static) {
+    let entered = ENTERED.with(|e| {
+        e.set(e.get() + 1);
+        e.get()
+    });
+    if open_user_id().as_deref() == Some(user_id.as_str()) {
+        project_books(store);
+        done(true);
+        return;
+    }
+    let doc_id = format!("user:{user_id}");
+    spawn(async move {
+        let stored = async {
+            let ds = DocStore::open(&doc_id).await?;
+            let persisted = ds.load().await?;
+            Ok::<_, rinch_storage::StorageError>((ds, persisted))
+        };
+        let (ds, doc) = match stored.await {
+            Ok((ds, persisted)) => (ds, persisted.as_ref().and_then(load_persisted)),
+            Err(e) => {
+                log::warn!("local-first user: load {doc_id}: {e}");
+                done(false);
+                return;
+            }
+        };
+        if ENTERED.with(|e| e.get()) != entered {
+            return;
+        }
+        let Some(doc) = doc else {
+            done(false);
+            return;
+        };
+        open_user(entered, ds, user_id, doc, false, store);
+        done(true);
+    });
+}
+
 /// A device with no list of its own takes the server's, as it does a project. Building
 /// one from the REST list instead makes a document unrelated to the server's, which the
 /// first sync can only refuse (§D8). That is left for when there is nothing to take.
@@ -707,7 +748,12 @@ pub fn project_books(store: AppStore) {
     let Some(entries) = USER.with(|u| u.borrow().as_ref().map(|s| sorted_entries(&s.doc))) else {
         return;
     };
-    let ask = SERVER.with(|s| s.borrow_mut().take_questions(&entries));
+    // Nothing to ask while the server has not said whose list it would answer for.
+    let ask = if crate::session::unconfirmed() {
+        Vec::new()
+    } else {
+        SERVER.with(|s| s.borrow_mut().take_questions(&entries))
+    };
     let books = SERVER.with(|s| shelf(entries, store.books.get(), &s.borrow()));
     store.books.set(books);
     if !ask.is_empty() {

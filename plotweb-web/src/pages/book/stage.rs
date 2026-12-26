@@ -146,6 +146,7 @@ pub(super) fn view_title(state: BookState, store: AppStore, view: &View) -> Stri
             .and_then(|r| manuscript_title(store, r))
             .unwrap_or_else(|| "Manuscript".to_string()),
         View::Timeline => "Timeline".to_string(),
+        View::Connections => "Connections".to_string(),
         View::Calendar => "Calendar".to_string(),
         View::History(root) => of("History", root),
         View::Typography(root) => of("Typography", root),
@@ -509,6 +510,9 @@ fn new_pane(state: BookState, store: AppStore, from: PaneId, below: bool) -> Opt
 /// Nothing but the focus (and a new, empty pane) changes here: the opener goes through
 /// [`surface::set_view`], which writes the pane out first.
 pub(super) fn place(state: BookState, store: AppStore, view: &View, how: How) -> Option<PaneState> {
+    // Here as well as in `surface::move_view`: a view shown already changes nothing there,
+    // but its row's sheet still goes away from under the finger.
+    super::tap_through::opened();
     let here = state.here();
     if !state.split {
         return Some(here);
@@ -710,6 +714,7 @@ pub(super) fn show_view(state: BookState, store: AppStore, pane: PaneState, view
                 BookPane::BetaReaders
             }
             View::Timeline => BookPane::Timeline,
+            View::Connections => BookPane::Connections,
             View::Calendar => BookPane::Calendar,
             View::Empty => BookPane::Empty,
         };
@@ -742,7 +747,7 @@ fn fill(state: BookState, store: AppStore, pane: PaneState) {
             state.history.reload(&state.bid_signal.get(), root);
         }
         BookPane::Calendar => super::panes::calendar::load_form_of(state, store),
-        BookPane::Chapters | BookPane::BetaReaders | BookPane::Timeline | BookPane::Empty => {}
+        BookPane::Chapters | BookPane::BetaReaders | BookPane::Timeline | BookPane::Connections | BookPane::Empty => {}
     }
 }
 
@@ -754,6 +759,7 @@ pub(super) fn open_tool(state: BookState, store: AppStore, tool: BookPane, how: 
         BookPane::BetaReaders => View::BetaReaders(root),
         BookPane::History => View::History(root),
         BookPane::Calendar => View::Calendar,
+        BookPane::Connections => View::Connections,
         _ => View::Timeline,
     };
     open_tool_view(state, store, view, how);
@@ -777,11 +783,12 @@ pub(super) fn open_tool_view(state: BookState, store: AppStore, view: View, how:
 // ── Back (§3.2) ──────────────────────────────────────────────────────────────
 
 /// The element of `pane` that scrolls what it shows.
-fn scroller(pane: PaneState) -> Option<NodeHandle> {
+pub(super) fn scroller(pane: PaneState) -> Option<NodeHandle> {
     pane.find(match pane.view.get() {
         BookPane::Editor(_) => ".editor-scroll",
         BookPane::NoteEditor(_) => ".note-editor-body",
         BookPane::Timeline => "#timeline-pane",
+        BookPane::Connections => ".cn-scroll",
         // The manuscript page's cards, or its settings (`ms_halves`); a page of another kind
         // while the project has no binder or no manuscript.
         BookPane::Chapters => {
@@ -1348,6 +1355,10 @@ fn render_drops(__scope: &mut RenderScope, state: BookState, store: AppStore, si
 /// focused editor): Ctrl+Alt+arrows move the focus, Ctrl+Alt+Shift+→ and ↓ split the
 /// focused pane right and down, Ctrl+Alt+W closes it, Ctrl+Alt+F turns its following of the
 /// scene's POV on or off. Whether the key was the panes'.
+///
+/// GNOME keeps the arrow chords for its workspaces, so letters do the same: Ctrl+Alt+H, J,
+/// K, U move left, down, right and up (an inverted T), and Ctrl+Alt+Shift+K and J split
+/// right and down.
 pub(super) fn pane_key(state: BookState, store: AppStore, e: &KeyEventData) -> bool {
     if e.is_up() {
         HELD.with(|h| {
@@ -1383,9 +1394,15 @@ pub(super) fn pane_key(state: BookState, store: AppStore, e: &KeyEventData) -> b
         (Some(Dir::Right), true) => PaneKey::Split(false),
         (Some(Dir::Down), true) => PaneKey::Split(true),
         (Some(dir), false) => PaneKey::Focus(dir),
-        (None, false) => match chord_letter(e) {
-            Some('w') => PaneKey::Close,
-            Some('f') => PaneKey::Follow,
+        (None, shift) => match (chord_letter(e), shift) {
+            (Some('h'), false) => PaneKey::Focus(Dir::Left),
+            (Some('j'), false) => PaneKey::Focus(Dir::Down),
+            (Some('k'), false) => PaneKey::Focus(Dir::Right),
+            (Some('u'), false) => PaneKey::Focus(Dir::Up),
+            (Some('k'), true) => PaneKey::Split(false),
+            (Some('j'), true) => PaneKey::Split(true),
+            (Some('w'), false) => PaneKey::Close,
+            (Some('f'), false) => PaneKey::Follow,
             _ => return false,
         },
         _ => return false,
@@ -1420,21 +1437,32 @@ enum PaneKey {
     Follow,
 }
 
-/// The letter a Ctrl+Alt press is the chord of, if it is one. A Latin layout goes by the
-/// letter the key types (so AZERTY's and Dvorak's W are where their W is); another script
-/// by the key's place (a Russian Ctrl+Alt+W types `ц`). A sign, a digit or a dead key is
-/// AltGr typing, which Windows sends as Ctrl+Alt (AltGr+W is `|` on a Czech layout): not
-/// a chord at all, and left to be typed.
+/// The letter a Ctrl+Alt press is the chord of, if it is one. Windows sends AltGr as
+/// Ctrl+Alt and rinch's key event does not say which was held (it has no `AltGraph`), so
+/// the key typed decides. A plain Latin letter is the chord, by the letter (AZERTY's and
+/// Dvorak's W are where their W is). Another script goes by the key's place (a Russian
+/// Ctrl+Alt+W types `ц`). Everything else is AltGr typing and left to be typed: a sign
+/// (AltGr+W is `|` on a Czech layout), a digit, a dead key, or a Latin letter beyond a–z
+/// (`å`, or Polish AltGr+L's `ł`).
 fn chord_letter(e: &KeyEventData) -> Option<char> {
     let by_place = || e.code.strip_prefix("Key").filter(|l| l.len() == 1).and_then(|l| l.chars().next()).map(|c| c.to_ascii_lowercase());
     let mut chars = e.key.chars();
     match (chars.next(), chars.next()) {
         (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_lowercase()),
+        (Some(c), None) if latin_beyond_ascii(c) => None,
         (Some(c), None) if c.is_alphabetic() || c.is_control() => by_place(),
         (Some(_), None) => None,
         _ if e.key == "Dead" => None,
         _ => by_place(),
     }
+}
+
+/// An accented or otherwise extended Latin letter (Latin-1, the Latin Extended blocks and
+/// the phonetic ones), `µ`, `ª` and `º` among them.
+fn latin_beyond_ascii(c: char) -> bool {
+    matches!(c,
+        '\u{aa}' | '\u{b5}' | '\u{ba}' | '\u{c0}'..='\u{2af}' | '\u{1d00}'..='\u{1eff}'
+        | '\u{2c60}'..='\u{2c7f}' | '\u{a720}'..='\u{a7ff}')
 }
 
 /// Ctrl+Alt+Shift+→ (↓): Split right (down) on the focused pane, as its strip's button.
@@ -1650,6 +1678,7 @@ enum Shows {
     Typography,
     BetaReaders,
     Timeline,
+    Connections,
     History,
     Calendar,
     Empty,
@@ -1663,6 +1692,7 @@ fn shows(view: &BookPane) -> Shows {
         BookPane::Typography => Shows::Typography,
         BookPane::BetaReaders => Shows::BetaReaders,
         BookPane::Timeline => Shows::Timeline,
+        BookPane::Connections => Shows::Connections,
         BookPane::History => Shows::History,
         BookPane::Calendar => Shows::Calendar,
         BookPane::Empty => Shows::Empty,
@@ -1783,7 +1813,6 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             size.set_if_changed((b.width.floor(), b.height.floor()));
             state.stage_px.set_if_changed(b.width.floor());
             state.stage_h.set_if_changed(b.height.floor());
-            state.stage_at.set_if_changed((b.x, b.y));
         }
     });
     stage
@@ -1801,35 +1830,6 @@ fn stage_style(state: BookState, (width, height): (f32, f32)) -> String {
     };
     let tracks: Vec<String> = tracks.iter().map(|w| format!("{w}px")).collect();
     format!("grid-template-columns:{};grid-template-rows:{height}px;", tracks.join(" "))
-}
-
-/// Is a pointer at `(x, y)` in the window reaching for a pane's strip (P10d): the top of
-/// any pane drawn, a stacked one's included, while the chrome is faded for writing.
-pub(super) fn reaching_for_a_strip(state: BookState, x: f64, y: f64) -> bool {
-    if drawn(state) != Drawing::Columns {
-        return false;
-    }
-    let (sx, sy) = stage_origin(state);
-    let size = (state.stage_px.get(), state.stage_h.get());
-    let rects = state.layout.with(|l| panes_model::pane_rects(size.0, size.1, l));
-    super::chrome_zone::at_a_pane_top(
-        x,
-        y,
-        rects.iter().map(|r| (sx + r.left as f64, sy + r.top as f64, r.width as f64)),
-    )
-}
-
-/// Where the stage's top left corner is in the window now: measured at the moment on the
-/// web (the stage can move without changing size, and the bounds signal hears some moves
-/// only once they end), from the last layout pass on desktop, which runs before every
-/// event is handled.
-fn stage_origin(state: BookState) -> (f64, f64) {
-    if let Some(stage) = crate::platform::document().and_then(|d| d.get_element_by_id("pane-stage")) {
-        let at = stage.get_bounding_client_rect();
-        return (at.left(), at.top());
-    }
-    let (x, y) = state.stage_at.get();
-    (x as f64, y as f64)
 }
 
 /// Where pane `id` is drawn on a stage `width` × `height`: its place among the columns, or,
@@ -2013,6 +2013,7 @@ fn render_pane(__scope: &mut RenderScope, page: BookState, store: AppStore, id: 
                     Shows::Typography => {super::panes::typography::render(__scope, state, store, pane)}
                     Shows::BetaReaders => {super::views::beta_readers(__scope, state, store, pane)}
                     Shows::Timeline => {super::panes::notes::render(__scope, state, store, pane)}
+                    Shows::Connections => {super::panes::connections::render(__scope, state, store, pane)}
                     Shows::History => {super::panes::history::render(__scope, state, store, pane)}
                     Shows::Calendar => {super::panes::calendar::render(__scope, state, store, pane)}
                     Shows::Empty => {render_empty(__scope, state, store, pane)}
@@ -2313,9 +2314,8 @@ pub(super) enum Switcher {
 }
 
 /// Whether `which` is drawn now: the panes drawn one at a time that way, more than one of
-/// them, and for the stops, not while the author writes with the chrome away (not where
-/// only the sidebar fades) or a phone's keyboard is up (§6.3).
-pub(super) fn switcher_shown(state: BookState, store: AppStore, which: Switcher) -> bool {
+/// them, and for the stops, not while the author writes or a phone's keyboard is up (§6.3).
+pub(super) fn switcher_shown(state: BookState, which: Switcher) -> bool {
     let want = match which {
         Switcher::Tabs => Drawing::Tabs,
         Switcher::Stops => Drawing::Stops,
@@ -2323,8 +2323,7 @@ pub(super) fn switcher_shown(state: BookState, store: AppStore, which: Switcher)
     state.split
         && drawn(state) == want
         && state.layout.with(|l| l.pane_count()) > 1
-        && !(which == Switcher::Stops
-            && ((state.editor_writing.get() && store.chrome_fade.get().fades_toolbar()) || state.keyboard_up.get()))
+        && !(which == Switcher::Stops && (state.editor_writing.get() || state.keyboard_up.get()))
 }
 
 /// Bring pane `id` to the front (its tab or stop pressed): focused, and the keyboard put
@@ -2522,6 +2521,8 @@ fn press_stop(state: BookState, store: AppStore, id: PaneId) {
     let n = state.stop_press.get().map_or(1, |(_, _, n)| n.wrapping_add(1));
     state.stop_pressed_long.set(None);
     state.stop_press.set(Some((id, (at.mouse_x, at.mouse_y), n)));
+    #[cfg(not(target_arch = "wasm32"))]
+    hold_stop(state, (at.mouse_x, at.mouse_y));
     rinch_core::reactive::unowned(|| {
         rinch_core::set_timeout(LONG_PRESS_MS, move || {
             if !state.live() || state.stop_press.get().is_none_or(|(p, _, m)| p != id || m != n) {
@@ -2562,6 +2563,27 @@ fn stop_released(state: BookState) {
                 })
             });
         }
+    });
+}
+
+/// Desktop: the press on a stop holds the pointer, so that its end is heard wherever it
+/// comes and however: let go, moved away, or taken away with no release (the window lost
+/// the keyboard, the system took the touch over). The stop's own handlers hear only what
+/// happens over it, and never a press taken away.
+///
+/// As the page: a press that closes its stop outlives it.
+#[cfg(not(target_arch = "wasm32"))]
+fn hold_stop(state: BookState, (x, y): (f32, f32)) {
+    state.owner.run(|| {
+        Drag::absolute()
+            .on_move(move |to_x, to_y| {
+                if (to_x - x).abs() > LONG_PRESS_SLOP_PX || (to_y - y).abs() > LONG_PRESS_SLOP_PX {
+                    state.stop_press.set_if_changed(None);
+                }
+            })
+            .on_end(move |_, _| stop_released(state))
+            .on_cancel(move |_, _| stop_released(state))
+            .start();
     });
 }
 
@@ -2618,7 +2640,7 @@ pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: A
     rsx! {
         div {
             // Above a phone's switcher, never over it: found covering the stop it named.
-            class: {move || if switcher_shown(state, store, Switcher::Stops) { "pane-toast above-stops" } else { "pane-toast" }},
+            class: {move || if switcher_shown(state, Switcher::Stops) { "pane-toast above-stops" } else { "pane-toast" }},
             role: "status",
             aria-live: "polite",
             style: {move || if state.pane_toast.get().is_some() { "" } else { "display:none;" }},
@@ -2794,6 +2816,52 @@ mod tests {
     }
 
     #[test]
+    fn an_accented_latin_letter_is_typing_wherever_its_key_is() {
+        // AltGr+W types `å` on some layouts, AltGr+L `ł` on a Polish one: typed, though
+        // the key's place says W, F or a pane move.
+        let (state, store) = page(&["harbour", "cliff"]);
+        for (key, code) in [("å", "KeyW"), ("Å", "KeyW"), ("é", "KeyF"), ("đ", "KeyF"), ("ł", "KeyK"), ("Í", "KeyJ"), ("ú", "KeyU"), ("µ", "KeyW")] {
+            assert!(!pane_key(state, store, &chord(key, code)), "{key} on {code}");
+        }
+        assert_eq!(state.layout.with(|l| l.pane_count()), 2, "no pane closed or made");
+        // Scripts that are not Latin still go by the key's place.
+        for (key, code) in [("а", "KeyF"), ("ς", "KeyW"), ("ص", "KeyW")] {
+            let (state, store) = page(&["harbour", "cliff"]);
+            assert!(pane_key(state, store, &chord(key, code)), "{key} on {code}");
+        }
+    }
+
+    #[test]
+    fn letters_move_and_split_where_the_system_keeps_the_arrows() {
+        let (state, store) = page(&["harbour", "cliff"]);
+        // A window with room for three columns and a pane below.
+        state.workspace_px.set(1600.0);
+        state.stage_h.set(900.0);
+        let ids: Vec<_> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        surface::focus(state, ids[1]);
+        assert!(pane_key(state, store, &chord("h", "KeyH")));
+        assert_eq!(state.layout.with(|l| l.focus), ids[0]);
+        assert!(pane_key(state, store, &chord("k", "KeyK")));
+        assert_eq!(state.layout.with(|l| l.focus), ids[1]);
+        // A Russian layout's H key types `р`.
+        assert!(pane_key(state, store, &chord("р", "KeyH")));
+        assert_eq!(state.layout.with(|l| l.focus), ids[0]);
+        let shifted = |key: &str, code: &str| KeyEventData::new(key, code).with_modifiers(true, true, true, false);
+        assert!(pane_key(state, store, &shifted("J", "KeyJ")));
+        assert_eq!(state.layout.with(|l| (l.pane_count(), l.columns.len())), (3, 2), "below");
+        assert!(pane_key(state, store, &chord("u", "KeyU")));
+        assert_eq!(state.layout.with(|l| l.focus), ids[0]);
+        assert!(pane_key(state, store, &chord("j", "KeyJ")));
+        assert_ne!(state.layout.with(|l| l.focus), ids[0]);
+        pane_key(state, store, &released("j", "KeyJ"));
+        assert!(pane_key(state, store, &shifted("K", "KeyK")));
+        assert_eq!(state.layout.with(|l| (l.pane_count(), l.columns.len())), (4, 3), "right");
+        // Only those: Shift with the others is nobody's.
+        assert!(!pane_key(state, store, &shifted("H", "KeyH")));
+        assert!(!pane_key(state, store, &shifted("U", "KeyU")));
+    }
+
+    #[test]
     fn a_held_pane_key_acts_once_until_it_is_let_go() {
         let (state, store) = page(&["harbour", "cliff", "ford"]);
         // Held: the system repeats the press, and the repeat is taken (it types nothing)
@@ -2887,7 +2955,7 @@ mod tests {
 
     #[test]
     fn a_width_draws_tabs_or_stops_and_loses_nothing() {
-        let (state, store) = page(&["harbour", "cliff", "ford"]);
+        let (state, _) = page(&["harbour", "cliff", "ford"]);
         let ids: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
         // Typed into, inside its save's delay.
         let typed = state.pane(ids[2]).unwrap();
@@ -2895,8 +2963,8 @@ mod tests {
         let before = state.layout.with(|l| l.to_json());
         for (width, tabs, stops) in [(1440.0, false, false), (900.0, true, false), (390.0, false, true), (360.0, false, true), (1440.0, false, false)] {
             state.workspace_px.set(width);
-            assert_eq!(switcher_shown(state, store, Switcher::Tabs), tabs, "tabs at {width}px");
-            assert_eq!(switcher_shown(state, store, Switcher::Stops), stops, "stops at {width}px");
+            assert_eq!(switcher_shown(state, Switcher::Tabs), tabs, "tabs at {width}px");
+            assert_eq!(switcher_shown(state, Switcher::Stops), stops, "stops at {width}px");
             assert_eq!(state.layout.with(|l| l.to_json()), before, "the same layout at {width}px");
             assert_eq!(state.panes.with(|p| p.len()), 3, "every pane kept at {width}px");
             assert!(typed.dirty.get(), "nothing flushed at {width}px");
@@ -2904,23 +2972,20 @@ mod tests {
         // The stops are put away while the author writes or the keyboard is up.
         state.workspace_px.set(390.0);
         state.editor_writing.set(true);
-        assert!(!switcher_shown(state, store, Switcher::Stops));
-        // With only the sidebar fading, the stops stay.
-        store.chrome_fade.set(crate::chrome_settings::ChromeFade::Sidebar);
-        assert!(switcher_shown(state, store, Switcher::Stops));
+        assert!(!switcher_shown(state, Switcher::Stops));
         state.editor_writing.set(false);
         state.keyboard_up.set(true);
-        assert!(!switcher_shown(state, store, Switcher::Stops));
+        assert!(!switcher_shown(state, Switcher::Stops));
         state.keyboard_up.set(false);
-        assert!(switcher_shown(state, store, Switcher::Stops));
+        assert!(switcher_shown(state, Switcher::Stops));
     }
 
     #[test]
     fn one_pane_has_no_switcher() {
-        let (state, store) = page(&["harbour"]);
+        let (state, _) = page(&["harbour"]);
         for width in [390.0, 900.0, 1440.0] {
             state.workspace_px.set(width);
-            assert!(!switcher_shown(state, store, Switcher::Tabs) && !switcher_shown(state, store, Switcher::Stops), "{width}px");
+            assert!(!switcher_shown(state, Switcher::Tabs) && !switcher_shown(state, Switcher::Stops), "{width}px");
         }
     }
 
@@ -2985,5 +3050,33 @@ mod tests {
         // The stop in front itself: its neighbour, as with any close.
         close_pressed(state, store, ids[0], ids[0]);
         assert_eq!(state.layout.with(|l| (l.pane_count(), l.focus)), (1, ids[1]));
+    }
+
+    #[test]
+    fn a_press_on_a_stop_ends_wherever_and_however_it_is_let_go() {
+        let (state, store) = page(&["harbour", "cliff"]);
+        state.workspace_px.set(390.0);
+        let id = state.layout.with(|l| l.panes().next().unwrap().id);
+        let held = || state.stop_press.get().is_some();
+        let press = || {
+            press_stop(state, store, id);
+            assert!(held());
+        };
+        let at = rinch_core::events::get_click_context();
+        // Taken away with no release: a cancelled touch, the window losing the keyboard.
+        press();
+        Drag::cancel();
+        assert!(!held(), "cancelled");
+        // Let go over something else, which the stop itself does not hear.
+        press();
+        rinch_core::finish_drag(at.mouse_x, at.mouse_y);
+        assert!(!held(), "let go");
+        // Moved: a little is still a press, more is not.
+        press();
+        rinch_core::update_drag(at.mouse_x + 4.0, at.mouse_y);
+        assert!(held());
+        rinch_core::update_drag(at.mouse_x + 40.0, at.mouse_y);
+        assert!(!held(), "moved away");
+        Drag::cancel();
     }
 }

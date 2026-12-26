@@ -23,7 +23,7 @@ pub fn BookJacket(
     children: &[NodeHandle],
 ) -> NodeHandle {
     let has_cover = cover_image.is_some();
-    let cover_url = cover_image.unwrap_or_default();
+    let cover_url = crate::pictures::shown(&cover_image.unwrap_or_default());
 
     let mut classes = vec!["bk-jacket"];
     if shared {

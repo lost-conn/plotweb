@@ -143,7 +143,7 @@ pub fn find_in_chapter_content(content: &str, query: &str, opts: FindOptions) ->
 /// once the chapter is actually opened, and the two searches only agree if they
 /// read the same document.
 pub fn chapter_doc(content: &str) -> Option<Node> {
-    let schema = Schema::starter_kit();
+    let schema = plotweb_text::schema();
     let trimmed = content.trim_start();
     if trimmed.starts_with('{')
         && let Ok(docnode) = serde_json::from_str::<DocNode>(trimmed)
@@ -372,7 +372,7 @@ mod tests {
     }
 
     fn state_of(doc: Node) -> EditorState {
-        EditorState::create(Rc::new(Schema::starter_kit()), doc, Vec::new())
+        EditorState::create(Rc::new(plotweb_text::schema()), doc, Vec::new())
     }
 
     fn ranges(hits: &[Hit]) -> Vec<(usize, usize)> {
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn a_hit_lands_on_exactly_the_matched_text() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         // The paragraph opens at 0, so its text starts at 1: "She rode" puts
         // `rode` at chars 4..8 of the block → positions 5..9.
         let doc = doc_of(&schema, &["She rode out"]);
@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn a_later_block_is_offset_by_the_earlier_blocks_sizes() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         // "hello" is 5 chars, so its paragraph spans 0..7 and the second
         // paragraph's text starts at 8.
         let doc = doc_of(&schema, &["hello", "rode"]);
@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn positions_are_char_offsets_not_byte_offsets() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         // Every char before the match is two bytes wide; a byte-offset answer
         // would be twice as far along.
         let doc = doc_of(&schema, &["мама мыла раму"]);
@@ -419,7 +419,7 @@ mod tests {
         // `rode` written as three text nodes — `ro` + bold `d` + `e` — which is
         // what bolding a letter mid-word leaves behind. The flat text is what
         // gets searched, so it is still one hit.
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let bold = Mark::simple(schema.mark_type("bold").unwrap().clone());
         let para = schema
             .branch(
@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn an_image_masks_one_char_and_does_not_shift_what_follows() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let image = schema
             .create_node(
                 "image",
@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn a_code_block_is_searched_unlike_the_spellcheckers_walk() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let code = schema
             .branch(
                 "code_block",
@@ -478,14 +478,14 @@ mod tests {
 
     #[test]
     fn an_empty_query_finds_nothing() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let doc = doc_of(&schema, &["She rode out"]);
         assert!(find_in_doc(&doc, "", plain()).is_empty());
     }
 
     #[test]
     fn a_snippet_quotes_the_context_and_says_where_the_match_is() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let doc = doc_of(&schema, &["She rode out at dawn"]);
         let hits = find_in_doc(&doc, "rode", plain());
         let (before, matched, after) = hits[0].snippet_parts();
@@ -498,7 +498,7 @@ mod tests {
 
     #[test]
     fn a_long_block_is_ellipsised_on_both_sides() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let filler = "x".repeat(200);
         let doc = doc_of(&schema, &[&format!("{filler} rode {filler}")]);
         let hits = find_in_doc(&doc, "rode", plain());
@@ -515,7 +515,7 @@ mod tests {
 
     #[test]
     fn the_snippet_match_is_the_hit_not_another_occurrence_in_the_context() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let doc = doc_of(&schema, &["rode and rode again"]);
         let hits = find_in_doc(&doc, "rode", plain());
         assert_eq!(hits.len(), 2);
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn stored_docnode_json_is_searched_as_the_editor_would_load_it() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let doc = doc_of(&schema, &["She rode out", "and rode back"]);
         let json = serde_json::to_string(&doc.to_doc().unwrap()).unwrap();
         let hits = find_in_chapter_content(&json, "rode", plain()).expect("readable");
@@ -561,7 +561,7 @@ mod tests {
 
     #[test]
     fn replace_all_rewrites_every_hit_in_one_transaction() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let state = state_of(doc_of(&schema, &["She rode out", "and rode back"]));
         let tr = replace_all_transaction(&state, "rode", plain(), "walked").expect("hits");
         // One transaction, one step per hit — which is what makes it one undo.
@@ -576,7 +576,7 @@ mod tests {
         // The back-to-front rule. Three hits in one block, each replacement
         // longer than what it replaces: applied front-to-back with the search's
         // own positions, the second and third would land off by 2 and 4.
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let state = state_of(doc_of(&schema, &["a cat, a cat, a cat"]));
         let tr = replace_all_transaction(&state, "cat", plain(), "kitten").expect("hits");
         let next = state.apply(tr);
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn replacing_with_a_shorter_string_works_the_same_way() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let state = state_of(doc_of(&schema, &["kitten kitten kitten"]));
         let tr = replace_all_transaction(&state, "kitten", plain(), "cat").expect("hits");
         let next = state.apply(tr);
@@ -594,7 +594,7 @@ mod tests {
 
     #[test]
     fn an_empty_replacement_deletes_the_hits() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let state = state_of(doc_of(&schema, &["she very much rode"]));
         let tr = replace_all_transaction(&state, "very much ", plain(), "").expect("hits");
         let next = state.apply(tr);
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn a_replacement_keeps_the_marks_the_match_was_wearing() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let italic = Mark::simple(schema.mark_type("italic").unwrap().clone());
         let para = schema
             .branch(
@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn replace_all_declines_when_there_is_nothing_to_replace() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let state = state_of(doc_of(&schema, &["She rode out"]));
         assert!(replace_all_transaction(&state, "walked", plain(), "x").is_none());
         assert!(replace_all_transaction(&state, "", plain(), "x").is_none());
@@ -641,7 +641,7 @@ mod tests {
 
     #[test]
     fn replace_all_honours_match_case_and_whole_word() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let state = state_of(doc_of(&schema, &["Cat cat catalogue"]));
 
         let cased = FindOptions {
@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn replace_one_rewrites_a_single_hit_and_leaves_the_caret_past_it() {
-        let schema = Schema::starter_kit();
+        let schema = plotweb_text::schema();
         let state = state_of(doc_of(&schema, &["rode and rode"]));
         let hits = find_in_doc(&state.doc, "rode", plain());
         let second = &hits[1];

@@ -166,10 +166,10 @@ test("a quote across bold and italic text, and across paragraphs", async ({ page
   await expect(editor(page).locator("strong")).toHaveText("on the");
   await expect(editor(page).locator("em")).toHaveText("lake");
 
-  // "Then" is in the way of the second quote now: the highlight is of what is still there.
+  // "Then" stands in the second quote now: the highlight is of the passage as it is.
   await returnChrome(page);
   await quote(page, "Note 1").click();
-  await expect.poll(() => highlighted(page)).toBe("anyone moved.");
+  await expect.poll(() => highlighted(page)).toBe("anyone moved.|Then Moonlight fell");
 });
 
 test("another scene opened while a quote is highlighted has no highlight, and both draw what is typed", async ({

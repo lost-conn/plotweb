@@ -30,6 +30,7 @@ pub mod spell;
 pub(crate) mod open_page;
 pub(crate) mod account;
 pub(crate) mod logout;
+pub(crate) mod session;
 pub mod store;
 mod unreadable;
 mod unstored;
@@ -44,7 +45,11 @@ pub mod platform;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_log;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(test, allow(dead_code))]
+mod kept_session;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod update;
+pub(crate) mod pictures;
 pub mod rinch_backend;
 
 use std::rc::Rc;
@@ -86,14 +91,11 @@ fn app() -> NodeHandle {
         }
     });
 
-    // Does this device want its writing spellchecked? Read before any editor
-    // exists, so the first chapter opened is already right (the default is on, so
-    // a slow read only ever turns it off a moment later — never on).
-    spell::settings::hydrate(store);
+    // Spellcheck is each manuscript's own setting now; drop what this device kept.
+    spell::settings::forget();
 
     // Does this device want the sidebar/toolbar/topbar to get out of the way while
-    // typing? Same "read before any editor exists" reasoning as spellcheck, just
-    // above.
+    // typing? Read before any editor exists, so the first chapter opened is already right.
     chrome_settings::hydrate(store);
     panes_settings::hydrate(store);
     editor_columns_settings::hydrate(store);
@@ -134,7 +136,7 @@ fn app() -> NodeHandle {
 
     if matches!(
         initial_route,
-        Route::Reader(_) | Route::ForgotPassword | Route::ResetPassword(_)
+        Route::Reader(_) | Route::ReaderFeedback(_) | Route::ForgotPassword | Route::ResetPassword(_)
     ) {
         // Public, no-auth pages — set directly without the session check that
         // would otherwise redirect a logged-out visitor to Login.
@@ -147,32 +149,9 @@ fn app() -> NodeHandle {
         router::replace_state(&initial_route);
         store.loading.set(false);
     } else {
-        let requested = initial_route;
-
-        // Check session on start
+        // Who is signed in, from the server, or from this device if it does not answer.
         // (A sign-out the server has not heard yet is sent first: `logout`.)
-        logout::check_session(store, move |result| {
-            match result {
-                Ok(user) => {
-                    crate::account::set_user(store, Some(user));
-                    let route = match &requested {
-                        Route::Login | Route::Register => Route::Dashboard,
-                        other => other.clone(),
-                    };
-                    router::replace_state(&route);
-                    store.current_route.set(route);
-                }
-                Err(_) => {
-                    let route = match &requested {
-                        Route::Register => Route::Register,
-                        _ => Route::Login,
-                    };
-                    router::replace_state(&route);
-                    store.current_route.set(route);
-                }
-            }
-            store.loading.set(false);
-        });
+        session::start(store, initial_route);
     }
 
     // Another tab of the browser signing out, or in as someone else, is this tab's too.
@@ -182,6 +161,8 @@ fn app() -> NodeHandle {
     // A sign-out the server did not hear is sent again, on a timer and whenever the tab
     // wakes, not only when the browser says it is back online.
     logout::install(store);
+    // And who is signed in is asked again, if the server could not say.
+    session::install(store);
 
     // Listen for browser back/forward navigation (web only — no History natively).
     #[cfg(target_arch = "wasm32")]
@@ -214,9 +195,15 @@ fn app() -> NodeHandle {
         // server did not hear goes first, and they wait for its answer, so nothing is sent
         // under a session the author has left.
         let online_closure = Closure::wrap(Box::new(move |_event: web_sys::Event| {
-            logout::before_reconnect(store, || {
+            logout::before_reconnect(store, move || {
+                // First, if the account was opened without the server's word: the others
+                // send nothing until it is confirmed, and go then.
+                session::wake(store);
                 sync::back_online();
                 open_page::back_online();
+                if !session::unconfirmed() {
+                    session::reached(store);
+                }
             });
         }) as Box<dyn FnMut(_)>);
         web_sys::window()
@@ -298,6 +285,7 @@ fn main() {
         app_id: Some(APP_ID.to_string()),
         ..Default::default()
     };
+    pictures::install();
     rinch::App::new(app)
         .window_props(props)
         .fonts(fonts::APP_FONTS)

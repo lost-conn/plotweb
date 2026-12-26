@@ -52,12 +52,12 @@ pub(super) struct SpellMenu {
 /// Registration has to happen *here* rather than after the editor is mounted:
 /// adding a plugin rebuilds the editor state, which discards the undo history,
 /// and this is the one moment there is none to lose. The plugin stays registered
-/// whether or not spellcheck is switched on — the switch lives in the plugin's
-/// shared state (see `crate::spell::plugin`), so flipping it costs a repaint
-/// rather than the author's undo stack.
-pub(super) fn spellchecked_editor(pane: crate::panes_model::PaneId) -> EditorHandle {
+/// whether or not spellcheck is switched on: flipping the switch handed back with the
+/// editor (see `crate::spell::plugin`) costs a repaint rather than the author's undo
+/// stack.
+pub(super) fn spellchecked_editor(pane: crate::panes_model::PaneId) -> (EditorHandle, crate::spell::plugin::Switch) {
     let handle = crate::rinch_backend::create_editor();
-    crate::spell::plugin::register(&handle);
+    let spell = crate::spell::plugin::register(&handle);
     // The find panel's highlighter, registered here for exactly the same reason
     // and at exactly the same moment: `add_plugin` rebuilds the editor state and
     // discards the undo history, so both plugins go on before there is any.
@@ -71,7 +71,8 @@ pub(super) fn spellchecked_editor(pane: crate::panes_model::PaneId) -> EditorHan
     handle.set_placeholder(CONTAINER_PLACEHOLDER);
     handle.set_placeholder("");
     super::quote_highlight::register(&handle);
-    handle
+    crate::fonts::follow_text(&handle);
+    (handle, spell)
 }
 
 /// What a container's empty editor says: its body is optional, and comes before what it
@@ -95,6 +96,8 @@ pub(super) struct PaneTools {
     pub history_of: Signal<Option<String>>,
     pub open_slot: Signal<&'static str>,
     pub show_feedback_sidebar: Signal<bool>,
+    /// The comments on the open scene whose passage is not as it was ([`super::passages`]).
+    pub changed_passages: Signal<std::collections::BTreeSet<String>>,
     pub sigil_active: Signal<Option<super::sigils::ActiveSigil>>,
     pub sigil_caret: Signal<Option<crate::pages::editor_utils::CaretAnchor>>,
     pub sigil_rows: Signal<Vec<super::sigils::Completion>>,
@@ -128,6 +131,7 @@ impl PaneTools {
             history_of: Signal::new(None),
             open_slot: Signal::new(""),
             show_feedback_sidebar: Signal::new(false),
+            changed_passages: Signal::new(Default::default()),
             sigil_active: Signal::new(None),
             sigil_caret: Signal::new(None),
             sigil_rows: Signal::new(Vec::new()),
@@ -180,8 +184,6 @@ pub(super) struct BookState {
     pub stage_px: Signal<f32>,
     /// The stage's height: what every stacked pane's height in pixels comes from (§4.2).
     pub stage_h: Signal<f32>,
-    /// Where the stage is in the window, for a pointer reaching for a lower pane's strip.
-    pub stage_at: Signal<(f32, f32)>,
     /// What the page says about its panes (one was reused, a follow pane was pinned).
     /// With the pane it is about, when that pane holds text that could not be saved (the
     /// message then offers the way out: `stage::say_stuck`).
@@ -227,18 +229,17 @@ pub(super) struct BookState {
     /// page's own effect keeps it, after opening again whatever was open on another).
     pub opened_as: Signal<(Option<crate::local_book::Structure>, bool)>,
     pub layout_timer: Signal<Option<rinch_core::TimeoutHandle>>,
-    /// True while the author is actively typing in the chapter editor — sidebar,
-    /// editor header/toolbar/"Notes here" row and feedback rail fade (and on
-    /// desktop, the sidebar, chrome rows and feedback rail also collapse to zero
-    /// width/height) while this is set. Set on `EditorHandle::on_change` (a real
-    /// content edit — cross-platform, unlike guessing at DOM `keydown` on a
-    /// surface that isn't `contenteditable`), but only when
-    /// `store.chrome_fade` fades something (the per-device choice — see
-    /// `crate::chrome_settings`, which also says whether only the sidebar goes); cleared on Escape or a
-    /// pointer move into a reveal zone (`chrome_zone::in_reveal_zone`) — no idle
-    /// timeout, and a move over the prose itself does not count, so the chrome
-    /// stays collapsed for as long as the author keeps looking at the page.
+    /// The author is writing in a scene: on a phone the row of pane stops is out of the way
+    /// (`stage::switcher_shown`). Set by a real edit (`EditorHandle::on_change`), cleared by
+    /// a tap, Escape, the soft keyboard going down or another pane in front. Nothing else
+    /// hides by itself.
     pub editor_writing: Signal<bool>,
+    /// The page's `.book-workspace`, once drawn.
+    pub workspace: Signal<Option<rinch::prelude::NodeHandle>>,
+    /// The collapsed bars that are up over the text (`bars_model`), and a count per bar of
+    /// the pointer's comings and goings, for what waits on it (`bars`).
+    pub bars: Signal<super::bars_model::Bars>,
+    pub bar_turns: Signal<std::collections::BTreeMap<super::bars_model::Place, u64>>,
 
     /// The spellcheck suggestion menu, when one is open. See [`SpellMenu`].
     pub spell_menu: Signal<Option<SpellMenu>>,
@@ -326,8 +327,8 @@ pub(super) struct BookState {
     /// submitting reads state, not the DOM (the DOM read no-oped on native).
     pub reply_drafts: Signal<HashMap<String, String>>,
 
-    /// Pending feedback scroll target: (selected_text, context_block)
-    pub pending_feedback_scroll: Signal<Option<(String, String)>>,
+    /// The passage to show once the scene it is in is open.
+    pub pending_feedback_scroll: Signal<Option<super::passages::Passage>>,
 
     /// The link being edited, and its sheet.
     pub editing_beta_link: Signal<Option<BetaReaderLink>>,
@@ -337,6 +338,8 @@ pub(super) struct BookState {
     /// Why the pause, resume or delete of a link (its id) did not happen: said wherever
     /// that link is listed.
     pub beta_list_error: Signal<Option<(String, String)>>,
+    /// The links could not be fetched, so none listed does not mean that there are none.
+    pub beta_links_unknown: Signal<bool>,
     /// The link last copied (its id) and whether it got to the clipboard: said wherever
     /// that link is listed. `beta_copies` counts the presses, so only the last one's
     /// "Copied" is taken down.
@@ -424,6 +427,8 @@ pub(super) struct BookState {
     pub timeline_drop: Signal<Option<f32>>,
     /// The window it shows, what is folded, followed or open in it.
     pub timeline: super::panes::timeline::TimelineView,
+    /// Whose connections are shown, and what is open in them.
+    pub connections: super::panes::connections::ConnectionsView,
     /// Whether excluded and cut scenes show too (P8c, §3.3): off by default.
     pub timeline_unread: Signal<bool>,
     /// The event being dragged, to nest it or take it out.
@@ -505,6 +510,8 @@ pub(super) struct BookState {
 
     // ── Book settings modal ──────────────────────────────────────
     pub show_book_settings_modal: Signal<bool>,
+    /// Why the open project settings were not saved, or their cover not taken.
+    pub book_settings_error: Signal<Option<String>>,
     pub edit_book_title: Signal<String>,
     pub edit_book_desc: Signal<String>,
     pub edit_book_cover: Signal<Option<String>>,
@@ -654,7 +661,6 @@ impl BookState {
             workspace_px: Signal::new(0.0),
             stage_px: Signal::new(0.0),
             stage_h: Signal::new(0.0),
-            stage_at: Signal::new((0.0, 0.0)),
             pane_toast: Signal::new(None),
             pane_toast_gen: Signal::new(0),
             restore_in: Signal::new(1),
@@ -676,6 +682,9 @@ impl BookState {
             layout_timer: Signal::new(None),
 
             editor_writing: Signal::new(false),
+            workspace: Signal::new(None),
+            bars: Signal::new(Default::default()),
+            bar_turns: Signal::new(Default::default()),
 
             spell_menu: tools.spell_menu,
 
@@ -722,6 +731,7 @@ impl BookState {
             edit_link: LinkForm::new(),
             beta_link_error: Signal::new(None),
             beta_list_error: Signal::new(None),
+            beta_links_unknown: Signal::new(false),
             beta_copy: Signal::new(None),
             beta_copies: Signal::new(0),
 
@@ -763,6 +773,7 @@ impl BookState {
             timeline_dragging: Signal::new(None),
             timeline_drop: Signal::new(None),
             timeline: super::panes::timeline::TimelineView::new(),
+            connections: super::panes::connections::ConnectionsView::new(),
             timeline_unread: Signal::new(false),
             ribbon_dragging: Signal::new(None),
             ribbon_over: Signal::new(None),
@@ -812,6 +823,7 @@ impl BookState {
             ms_half: Signal::new(Default::default()),
 
             show_book_settings_modal: Signal::new(false),
+            book_settings_error: Signal::new(None),
             edit_book_title: Signal::new(String::new()),
             edit_book_desc: Signal::new(String::new()),
             edit_book_cover: Signal::new(None),

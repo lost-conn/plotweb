@@ -395,9 +395,15 @@ pub fn now_stamp() -> String {
 /// trip per document per poll — the difference between a constant trickle and a burst
 /// of requests for a book with many chapters. Read from the manifests; no document is
 /// loaded.
+///
+/// `unclaimed`: list bodies no device has synced yet too. Only where the canonical copy is
+/// the live text whoever wrote it (a project-backed book's: an import, a draft, a note of
+/// the agent's), never one a backfill left behind while git moved on. Whoever fetches one
+/// claims it ([`claim_as_is`]).
 pub fn canonical_heads(
     crdt_dir: &Path,
     doc_ids: &[String],
+    unclaimed: bool,
 ) -> Result<HashMap<String, Vec<String>>, SyncError> {
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
@@ -411,7 +417,7 @@ pub fn canonical_heads(
             // stale text over the current content. Such a document becomes safe to
             // share only once a device claims it (`adopt`), which republishes it from
             // git-current content.
-            if manifest.synced_at.is_none() {
+            if manifest.synced_at.is_none() && !(unclaimed && is_body_doc(doc_id)) {
                 continue;
             }
             out.insert(doc_id.clone(), manifest.heads);
@@ -454,31 +460,44 @@ pub fn doc_heads(crdt_dir: &Path, doc_id: &str) -> Result<Option<Vec<String>>, S
     Ok(read_manifest(&store, doc_id)?.map(|m| m.heads))
 }
 
-/// Every manifest write in this process, counted per `project:` document (phase P, P7c
-/// review): the binder guard's cache key (`binder::Binder`), so asking whether a book is
-/// a binder book never opens the store while its project has not moved. A count only
-/// grows; two stores in one process (tests) share it, which only costs a re-check.
-static PROJECT_WRITES: std::sync::LazyLock<StdMutex<HashMap<String, u64>>> =
+/// What a document's manifest says of it. As [`doc_heads`], nothing else is read.
+pub fn doc_manifest(crdt_dir: &Path, doc_id: &str) -> Result<Option<DocManifest>, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    read_manifest(&store, doc_id)
+}
+
+/// Every manifest write in this process, counted per document (phase P, P7c review): the
+/// binder guard's cache key (`binder::Binder`), so asking whether a book is a binder book
+/// never opens the store while its project has not moved, and what `text_marks` knows of a
+/// body's. A count only grows; two stores in one process (tests) share it, which only costs
+/// a re-check.
+static DOC_WRITES: std::sync::LazyLock<StdMutex<HashMap<String, u64>>> =
     std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-/// How many times this process has written `doc_id`'s manifest (0 if never). Only
-/// `project:` documents are counted.
-pub fn project_writes(doc_id: &str) -> u64 {
-    PROJECT_WRITES
+/// How many times this process has written (or deleted) `doc_id`'s manifest; 0 if never.
+pub fn doc_writes(doc_id: &str) -> u64 {
+    DOC_WRITES
         .lock()
         .map(|m| m.get(doc_id).copied().unwrap_or(0))
         .unwrap_or(0)
 }
 
-/// Publish a manifest (the commit point of a generation), counting it for a
-/// `project:` document ([`project_writes`]).
-fn put_manifest(store: &FsStore, doc_id: &str, encoded: &[u8]) -> Result<(), rinch_storage::StorageError> {
-    let done = block_on(store.put(&format!("{doc_id}/manifest"), encoded));
-    if doc_id.starts_with("project:")
-        && let Ok(mut m) = PROJECT_WRITES.lock()
-    {
+/// [`doc_writes`] of a `project:` document.
+pub fn project_writes(doc_id: &str) -> u64 {
+    doc_writes(doc_id)
+}
+
+fn count_write(doc_id: &str) {
+    if let Ok(mut m) = DOC_WRITES.lock() {
         *m.entry(doc_id.to_string()).or_insert(0) += 1;
     }
+}
+
+/// Publish a manifest (the commit point of a generation), counting it ([`doc_writes`]).
+fn put_manifest(store: &FsStore, doc_id: &str, encoded: &[u8]) -> Result<(), rinch_storage::StorageError> {
+    let done = block_on(store.put(&format!("{doc_id}/manifest"), encoded));
+    count_write(doc_id);
     done
 }
 
@@ -544,6 +563,7 @@ pub fn delete_doc(crdt_dir: &Path, doc_id: &str) -> Result<usize, SyncError> {
     for key in manifest.iter().chain(rest.iter()) {
         block_on(store.delete(key)).map_err(|e| SyncError::Store(e.to_string()))?;
         removed += 1;
+        count_write(doc_id);
     }
     Ok(removed)
 }
@@ -696,12 +716,21 @@ pub fn replace_canonical_from_git(
     // what those devices were syncing against — on 2026-08-29 nothing kept it, and the
     // only surviving copy was in one browser's IndexedDB.
     let epoch = prev.as_ref().map(|m| m.epoch).unwrap_or(0) + 1;
-    if let Some(existing) = load_snapshot(&store, doc_id, prev.as_ref())? {
+    // If it cannot be kept, nothing is replaced.
+    let unreadable = if is_body_doc(doc_id) {
+        matches!(crate::stored_body::read(&store, doc_id)?, crate::stored_body::Stored::Damaged(_))
+    } else {
+        let raw = block_on(store.get(&format!("{doc_id}/manifest"))).map_err(|e| SyncError::Store(e.to_string()))?;
+        prev.is_none() && raw.is_some()
+    };
+    if unreadable {
+        // Which of its files was the live one may be unknown: all of them.
+        crate::stored_body::set_aside(&store, doc_id)?;
+    } else if let Some(existing) = load_snapshot(&store, doc_id, prev.as_ref())? {
         let key = format!("_quarantine/{doc_id}/e{epoch}/snapshot");
-        if let Err(e) = block_on(store.put(&key, &existing)) {
-            // Not fatal, but loud: proceeding means the pre-rebuild copy is gone.
-            eprintln!("[reconcile] {doc_id}: could not quarantine the pre-rebuild copy: {e}");
-        }
+        block_on(store.put(&key, &existing)).map_err(|e| {
+            SyncError::Store(format!("{doc_id}: not replaced, the copy it holds could not be kept aside: {e}"))
+        })?;
     }
 
     let generation = next_gen(prev.as_ref().and_then(|m| m.generation.as_deref()));
@@ -767,7 +796,7 @@ pub fn adopt_doc(
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
 
-    let manifest = read_manifest(&store, doc_id)?;
+    let mut manifest = read_manifest(&store, doc_id)?;
     if manifest.as_ref().is_some_and(|m| m.synced_at.is_some()) {
         return Ok(Adoption::AlreadyOwned);
     }
@@ -778,6 +807,7 @@ pub fn adopt_doc(
     {
         crate::stored_body::accept(doc_id, &damage, full_doc)?;
         crate::stored_body::set_aside(&store, doc_id)?;
+        manifest = Some(damage.succeeded());
     }
 
     // Validate before writing: a doc we can't load is not a doc we should canonicalize.
@@ -792,6 +822,7 @@ pub fn adopt_doc(
         doc.transact_mut()
             .apply_update(update)
             .map_err(|e| SyncError::BadMessage(format!("unusable yrs document: {e}")))?;
+        crate::text_marks::check(None, full_doc)?;
         vec![body_fingerprint(full_doc)]
     } else {
         let mut doc = AutoCommit::load(full_doc).map_err(|e| {
@@ -821,7 +852,8 @@ pub struct SyncRoundResult {
     pub changed: bool,
     /// Whether it did only bookkeeping (a word goal, or the words written toward one:
     /// [`plotweb_crdt::project::goal`]; what a manuscript's new beta links start from:
-    /// [`plotweb_crdt::project::link_defaults`]). Stored and synced as any change,
+    /// [`plotweb_crdt::project::link_defaults`]; its spellcheck switch:
+    /// [`plotweb_crdt::project::spellcheck`]). Stored and synced as any change,
     /// but no edit of the project: its `updated_at` stays, and no version is recorded.
     pub only_bookkeeping: bool,
 }
@@ -929,22 +961,31 @@ fn sync_round_inner(
             Some(now_stamp()),
             !only_bookkeeping,
         )?;
-    } else if let Some(m) = manifest.as_ref().filter(|m| m.synced_at.is_none()) {
-        // A pure *pull* — no snapshot rewrite, but the doc still becomes client-owned,
-        // and that has to be recorded. A client now holds this document's history, so
-        // re-projecting it from git would fork a second, disjoint history that merges
-        // by concatenation (§D8). Stamping `synced_at` is what stops the backfill.
-        let stamped = DocManifest {
-            synced_at: Some(now_stamp()),
-            ..m.clone()
-        };
-        let encoded =
-            serde_json::to_vec(&stamped).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
-        put_manifest(&store, doc_id, &encoded)
-            .map_err(|e| SyncError::Store(e.to_string()))?;
+    } else {
+        // A pure *pull* — no snapshot rewrite, but the doc still becomes client-owned.
+        stamp_owned(&store, doc_id, manifest.as_ref())?;
     }
 
     Ok(SyncRoundResult { reply, changed, only_bookkeeping })
+}
+
+/// Record that a client holds this document's history, if it is not recorded: re-projecting
+/// it from git, or letting another device put its own document in its place ([`adopt_doc`]),
+/// would fork a second, disjoint history that merges by concatenation (§D8).
+fn stamp_owned(store: &FsStore, doc_id: &str, manifest: Option<&DocManifest>) -> Result<(), SyncError> {
+    let Some(m) = manifest.filter(|m| m.synced_at.is_none()) else { return Ok(()) };
+    let stamped = DocManifest { synced_at: Some(now_stamp()), ..m.clone() };
+    let encoded = serde_json::to_vec(&stamped).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
+    put_manifest(store, doc_id, &encoded).map_err(|e| SyncError::Store(e.to_string()))
+}
+
+/// A device is about to be given `doc_id` whole, as it is, or something kept elsewhere
+/// points into it (`crate::beta_anchors`): from here on it is the history
+/// every device joins ([`stamp_owned`]). The caller holds the document's lock.
+pub fn claim_as_is(crdt_dir: &Path, doc_id: &str) -> Result<(), SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    stamp_owned(&store, doc_id, read_manifest(&store, doc_id)?.as_ref())
 }
 
 /// The document's origins: every change with no dependencies.
@@ -1082,7 +1123,7 @@ pub enum BodyExchange {
 ///
 /// Empty on either side is *not* disjoint: a client with no document yet, or a server
 /// that has never held one, has nothing to conflict with and takes the ordinary path.
-fn histories_are_unrelated(client_sv: &yrs::StateVector, server_sv: &yrs::StateVector) -> bool {
+pub(crate) fn histories_are_unrelated(client_sv: &yrs::StateVector, server_sv: &yrs::StateVector) -> bool {
     if client_sv.is_empty() || server_sv.is_empty() {
         return false;
     }
@@ -1170,6 +1211,15 @@ pub fn body_apply_told(
         BodyDoc::Damaged(damage) => (yrs::Doc::new(), false, Some(damage)),
     };
 
+    // Rebuilt since this device asked what the server lacks (a version restored over a copy
+    // that could not be read, say): what it sends is then the whole of another document.
+    if existed
+        && read_manifest(&store, doc_id)?.is_some_and(|m| m.epoch > 0)
+        && crate::stored_body::stands_apart(&doc, update)
+    {
+        return Err(SyncError::UnrelatedHistory);
+    }
+
     let update = yrs::Update::decode_v1(update)
         .map_err(|e| SyncError::BadMessage(format!("not a yrs update: {e}")))?;
     let before = body_bytes(&doc);
@@ -1182,6 +1232,7 @@ pub fn body_apply_told(
     if existed && after == before {
         return Ok(BodyApplied { changed: false, restored: None });
     }
+    crate::text_marks::check(existed.then_some(&before), &after)?;
 
     let (manifest, restored) = match damage {
         None => (read_manifest(&store, doc_id)?, None),
@@ -1189,7 +1240,7 @@ pub fn body_apply_told(
             let restored = crate::stored_body::accept(doc_id, &damage, &after)?;
             crate::stored_body::set_aside(&store, doc_id)?;
             println!("[damaged] {doc_id}: replaced by a device's copy ({})", restored.word());
-            (damage.manifest, Some(restored))
+            (Some(damage.succeeded()), Some(restored))
         }
     };
     save_snapshot(
@@ -1267,6 +1318,95 @@ pub fn apply_body_content(
         vec![body_fingerprint(&updated)],
         manifest.as_ref().and_then(|m| m.synced_at.clone()),
     )?;
+    Ok(true)
+}
+
+/// What [`edit_note_body`] wrote.
+pub(crate) struct NoteBodyEdited {
+    /// The body had no document until now.
+    pub created: bool,
+    /// See [`plotweb_crdt::NoteTextEdited::paragraph`].
+    pub paragraph: Option<String>,
+}
+
+/// Make one edit of a note's text ([`plotweb_crdt::edit_note_text`]) on its stored document,
+/// as [`apply_body_content`] does for a whole body: the result continues the same history
+/// and ownership is carried through. The inner `Err` is a refusal: nothing was written. A
+/// copy that cannot be read is [`SyncError::Damaged`]. Blocking; the caller holds the
+/// document's lock.
+pub(crate) fn edit_note_body(
+    crdt_dir: &Path,
+    doc_id: &str,
+    edit: &plotweb_crdt::NoteTextEdit,
+    max_chars: usize,
+) -> Result<Result<NoteBodyEdited, plotweb_crdt::NoteTextRefusal>, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let (existing, manifest) = match crate::stored_body::read(&store, doc_id)? {
+        crate::stored_body::Stored::Absent => (None, None),
+        crate::stored_body::Stored::Whole { bytes, manifest } => (Some(bytes), manifest),
+        crate::stored_body::Stored::Damaged(d) => {
+            return Err(SyncError::Damaged(format!("{doc_id}: {}", d.why)));
+        }
+    };
+    let edited = match plotweb_crdt::edit_note_text(existing.as_deref(), edit, max_chars) {
+        Ok(edited) => edited,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    save_snapshot(
+        &store,
+        doc_id,
+        "note",
+        manifest.as_ref(),
+        &edited.bytes,
+        vec![body_fingerprint(&edited.bytes)],
+        manifest.as_ref().and_then(|m| m.synced_at.clone()),
+    )?;
+    Ok(Ok(NoteBodyEdited { created: existing.is_none(), paragraph: edited.paragraph }))
+}
+
+/// [`apply_body_content`] for a version the author restores from the history, and nothing
+/// else: it may also take the place of a copy that cannot be read (`crate::stored_body`),
+/// which is set aside first; if that fails nothing is written. The caller holds the
+/// document's lock.
+///
+/// Over such a copy the version is a **new document**, one epoch on and owned: a device that
+/// still holds the lost text shares no history with it, is refused by the ordinary exchange
+/// (§D8, 409) and carries its work over, and can never put its copy in this one's place by
+/// adoption. A version with nothing in this body does not replace it: the damaged bytes may
+/// still be all there is, and an empty chapter that reads would hide that.
+pub fn restore_body_content(
+    crdt_dir: &Path,
+    doc_id: &str,
+    doc_type: &str,
+    content: &str,
+    kind: plotweb_crdt::BodyKind,
+) -> Result<bool, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let crate::stored_body::Stored::Damaged(damage) = crate::stored_body::read(&store, doc_id)? else {
+        return apply_body_content(crdt_dir, doc_id, doc_type, content, kind);
+    };
+    let bytes = plotweb_crdt::project_body(content, kind).map_err(SyncError::Automerge)?;
+    if !crate::stored_body::holds_something(&bytes) {
+        return Err(SyncError::Damaged(format!(
+            "{doc_id}: {}; not replaced: the version has no text for it",
+            damage.why
+        )));
+    }
+    crate::stored_body::set_aside(&store, doc_id)?;
+    let mut prev = damage.succeeded();
+    prev.epoch += 1;
+    save_snapshot(
+        &store,
+        doc_id,
+        doc_type,
+        Some(&prev),
+        &bytes,
+        vec![body_fingerprint(&bytes)],
+        Some(now_stamp()),
+    )?;
+    println!("[damaged] {doc_id}: replaced by a version restored from the history");
     Ok(true)
 }
 

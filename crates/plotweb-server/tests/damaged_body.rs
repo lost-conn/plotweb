@@ -411,3 +411,178 @@ async fn a_manifest_from_before_the_restore_facts_still_restores() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap(), json!({ "restored": "unknown" }));
 }
+
+// ── A version restored over it ───────────────────────────────────────────────
+
+/// The book's versions, newest first, as History lists them.
+async fn versions(app: &mut TestApp, book: &str) -> Vec<Value> {
+    let r = app.get(&format!("/api/books/{book}/history")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    r.json.as_array().unwrap().iter().filter(|e| e["oid"].as_str().unwrap().starts_with("cp-")).cloned().collect()
+}
+
+async fn record(app: &mut TestApp, book: &str) -> String {
+    app.state().checkpoints.mark(book);
+    let quiet = std::time::Duration::ZERO;
+    plotweb_server::checkpoint::flush(app.state(), quiet, quiet).await;
+    versions(app, book).await[0]["oid"].as_str().unwrap().to_string()
+}
+
+async fn restore(app: &mut TestApp, book: &str, version: &str) -> common::Resp {
+    app.post(&format!("/api/books/{book}/history/{version}/restore"), &json!({})).await
+}
+
+async fn chapter(app: &mut TestApp, book: &str, id: &str) -> String {
+    let r = app.get(&format!("/api/books/{book}/chapters/{id}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    r.json["content"].as_str().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_restore_takes_a_damaged_texts_place_and_keeps_its_bytes() {
+    let (mut app, book, ch, _) = book_and_note().await;
+    let doc = format!("chapter:{}", ch[0]);
+    let version = record(&mut app, &book).await;
+    // A device writes on, no version holds that, and the server's copy of it breaks. The
+    // other chapter has work no version holds either.
+    let device = Device::holding(&mut app, &book, &doc).await.writes("Salt on the wind. Newer words.");
+    assert_eq!(device.sync(&mut app, &book, &doc).await.0, StatusCode::OK);
+    let other = Device::holding(&mut app, &book, &format!("chapter:{}", ch[1])).await.writes("Rewritten since.");
+    assert_eq!(other.sync(&mut app, &book, &format!("chapter:{}", ch[1])).await.0, StatusCode::OK);
+    let lineage = {
+        let store = rinch_storage::FsStore::open(app.crdt_dir().clone()).unwrap();
+        sync::read_manifest(&store, &doc).unwrap().unwrap().lineage
+    };
+    overwrite(&app, &doc, b"not a document");
+
+    // Nothing but the author's restore does it.
+    app.state().checkpoints.mark(&book);
+    let quiet = std::time::Duration::ZERO;
+    let before = versions(&mut app, &book).await.len();
+    plotweb_server::checkpoint::flush(app.state(), quiet, quiet).await;
+    assert_eq!(versions(&mut app, &book).await.len(), before, "no version with a hole in it");
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/{}", ch[0]), &json!({ "content": paragraph_doc("Over REST.") }))
+        .await;
+    assert_eq!(r.json["canonical"], json!(false), "a REST save is not stored, and says so: {}", r.json);
+    assert_eq!(sync::store_get(app.crdt_dir(), &snapshot_key(&app, &doc)).unwrap().unwrap(), b"not a document");
+    assert!(set_aside(&app, &doc).is_empty());
+
+    let r = restore(&mut app, &book, &version).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let text = chapter(&mut app, &book, &ch[0]).await;
+    assert!(text.contains("Salt on the wind.") && !text.contains("Newer"), "{text}");
+    let kept = set_aside(&app, &doc);
+    assert!(kept.iter().any(|(k, b)| k.ends_with("/snapshot") && b == b"not a document"), "{kept:?}");
+    // The same chapter, one rebuild on: a device knows it for the one it has.
+    let store = rinch_storage::FsStore::open(app.crdt_dir().clone()).unwrap();
+    let m = sync::read_manifest(&store, &doc).unwrap().unwrap();
+    assert_eq!((m.lineage, m.epoch, m.synced_at.is_some()), (lineage, 1, true));
+
+    // The version taken just before says which text it could not read, and has the other.
+    let all = versions(&mut app, &book).await;
+    let taken = all.iter().position(|v| v["message"].as_str().unwrap().starts_with("Restored to")).unwrap();
+    let before = &all[taken + 1];
+    assert!(before["message"].as_str().unwrap().contains("“Harbour” could not be read"), "{before}");
+    let at = format!("/api/books/{book}/history/{}", before["oid"].as_str().unwrap());
+    let r = app.get(&format!("{at}/chapters")).await;
+    assert_eq!(r.json[0]["unreadable"], json!(true), "{}", r.json);
+    assert!(r.json[1].get("unreadable").is_none(), "{}", r.json);
+    let r = app.get(&format!("{at}/chapters/{}", ch[0])).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(r.json["error"].as_str().unwrap().contains("could not be read"), "{}", r.json);
+    let r = app.get(&format!("{at}/chapters/{}", ch[1])).await;
+    assert!(r.json["content"].as_str().unwrap().contains("Rewritten since."), "{}", r.json);
+    let r = app.get(&format!("{at}/diff")).await;
+    let harbour = r.json["changed_chapters"].as_array().unwrap().iter().find(|c| c["chapter_id"] == json!(ch[0])).unwrap();
+    assert_eq!((&harbour["change_type"], &harbour["hunks"]), (&json!("could not be read"), &json!([])));
+
+    // Restoring *that* one never blanks the chapter: the rest is restored, and it says so.
+    let id = before["oid"].as_str().unwrap().to_string();
+    let r = restore(&mut app, &book, &id).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(r.json["error"].as_str().unwrap().contains("Harbour"), "{}", r.json);
+    assert!(chapter(&mut app, &book, &ch[0]).await.contains("Salt on the wind."));
+    assert!(chapter(&mut app, &book, &ch[1]).await.contains("Rewritten since."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_with_the_newer_text_meets_the_ordinary_409_after_the_restore() {
+    // With its manifest whole, and with that lost too.
+    for manifest_lost in [false, true] {
+        let (mut app, book, ch, _) = book_and_note().await;
+        let doc = format!("chapter:{}", ch[0]);
+        let version = record(&mut app, &book).await;
+        let device = Device::holding(&mut app, &book, &doc).await.writes("Salt on the wind. Newer words.");
+        assert_eq!(device.sync(&mut app, &book, &doc).await.0, StatusCode::OK);
+        overwrite(&app, &doc, b"not a document");
+        if manifest_lost {
+            sync::store_put(app.crdt_dir(), &format!("{doc}/manifest"), b"{ cut").unwrap();
+        }
+        assert_eq!(restore(&mut app, &book, &version).await.status, StatusCode::OK);
+
+        let (status, _) = device.sync(&mut app, &book, &doc).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        // It had asked while the copy was damaged, and sends all it has only now.
+        let (status, _) = app.post_bytes(&format!("{}/update", uri(&book, &doc)), &device.full()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "never merged: it would say everything twice");
+        // Nor by adoption, whatever it believes.
+        let (_, reply) = app.post_bytes(&format!("{}/adopt", uri(&book, &doc)), &device.full()).await;
+        let text = chapter(&mut app, &book, &ch[0]).await;
+        assert!(!text.contains("Newer"), "{text} {}", String::from_utf8_lossy(&reply));
+        assert_eq!(text.matches("Salt on the wind").count(), 1, "{text}");
+
+        // What the client does with a 409: takes the server's copy, puts its own work on
+        // it, and sends that.
+        let (_, headers) = app.get_bytes_with_headers(&uri(&book, &doc)).await;
+        assert_eq!(headers.get("x-plotweb-lineage").is_some(), !manifest_lost, "a lost lineage is not made up");
+        let carried = Device::holding(&mut app, &book, &doc).await.writes("Salt on the wind. Newer words.");
+        assert_eq!(carried.sync(&mut app, &book, &doc).await.0, StatusCode::OK);
+        let text = chapter(&mut app, &book, &ch[0]).await;
+        assert!(text.contains("Newer words.") && text.matches("Salt on the wind").count() == 1, "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_that_cannot_keep_the_damaged_bytes_replaces_nothing() {
+    let (mut app, book, ch, _) = book_and_note().await;
+    let doc = format!("chapter:{}", ch[0]);
+    overwrite(&app, &doc, b"not a document");
+    let manifest = format!("{doc}/manifest");
+    let before = sync::store_get(app.crdt_dir(), &manifest).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |m| std::fs::set_permissions(app.crdt_dir(), std::fs::Permissions::from_mode(m)).unwrap();
+    let over = |text: &str| {
+        let content = if text.is_empty() { String::new() } else { paragraph_doc(text) };
+        sync::restore_body_content(app.crdt_dir(), &doc, "chapter", &content, plotweb_crdt::BodyKind::Chapter)
+    };
+    mode(0o500);
+    let refused = over("The version's text.");
+    mode(0o700);
+    assert!(refused.is_err(), "{refused:?}");
+    let live = || sync::store_get(app.crdt_dir(), &snapshot_key(&app, &doc)).unwrap().unwrap();
+    assert_eq!(live(), b"not a document");
+    assert_eq!(sync::store_get(app.crdt_dir(), &manifest).unwrap(), before);
+
+    // Nor does a version with nothing in this chapter: a blank would hide the damage.
+    assert!(over("").is_err());
+    assert_eq!(live(), b"not a document");
+    assert!(set_aside(&app, &doc).is_empty());
+    over("The version's text.").unwrap();
+    assert!(chapter(&mut app, &book, &ch[0]).await.contains("The version's text."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chapter_added_since_whose_text_is_damaged_is_not_removed_by_a_restore() {
+    let (mut app, book, ch, _) = book_and_note().await;
+    let version = record(&mut app, &book).await;
+    let added = app.create_chapter(&book, "Added since").await;
+    let r = app.put(&format!("/api/books/{book}/chapters/{added}"), &json!({ "content": paragraph_doc("New.") })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    overwrite(&app, &format!("chapter:{added}"), b"not a document");
+
+    let r = restore(&mut app, &book, &version).await;
+    let list = app.get(&format!("/api/books/{book}/chapters?unreadable=mark")).await.json;
+    let ids: Vec<&str> = list.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [ch[0].as_str(), ch[1].as_str(), added.as_str()], "{} {}", r.status, r.json);
+}

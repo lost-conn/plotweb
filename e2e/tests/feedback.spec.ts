@@ -3,6 +3,7 @@ import {
   createBetaLink,
   createBook,
   importChapters,
+  openBetaReadersPane,
   openChapter,
   openFeedbackSidebar,
   registerNewUser,
@@ -19,9 +20,8 @@ import {
  *     server, not just optimistically shown.
  *
  *  2. The author replies to a seeded feedback item from the in-editor feedback
- *     sidebar, driving the reply textarea with real keystrokes to guard the
- *     rinch PR #94 behaviour: **Enter** submits the reply (and suppresses the
- *     newline), **Shift+Enter** inserts a newline and does NOT submit.
+ *     sidebar, driving the reply textarea with real keystrokes: **Enter** makes
+ *     a new line, **Ctrl+Enter** or the button sends.
  */
 
 const READER_ORIGIN = "http://localhost:3000";
@@ -140,28 +140,22 @@ test("beta reader submits feedback on a selected text range, and it persists", a
       })
       .toBe(true);
 
-    // The feedback rail is gone — existing feedback now surfaces as a
-    // `.rd-mark` underline right where the words are. Wrapping is applied
-    // right after a successful submit (`refresh_marks`), no reload needed.
+    // It is underlined where the words are, right after the submit, no reload needed.
     const mark = reader.locator("mark.rd-mark", { hasText: TARGET_PHRASE });
     await expect(mark).toBeVisible();
+    await expect(reader.locator(".feedback-tooltip.visible")).toHaveCount(0);
 
-    // Clicking it opens the popover with the quote and the comment just left.
+    // Pressing it shows the comment in the sidebar (reader-feedback.spec.ts has the rest).
     await mark.click();
-    await expect(reader.locator(".feedback-tooltip.visible")).toBeVisible();
-    await expect(reader.locator(".feedback-tooltip-quote")).toContainText(TARGET_PHRASE);
-    await expect(reader.locator(".feedback-tooltip-comment")).toContainText(comment);
-
-    // And it appears under "Your notes" at the foot of Contents.
-    await reader.locator(".feedback-tooltip-actions").getByRole("button", { name: "Close" }).click();
-    await reader.locator(".reader-topbar .rinch-action-icon").first().click();
-    await expect(reader.locator(".reader-note-item")).toContainText(TARGET_PHRASE);
+    const card = reader.locator(".reader-fb .reader-fb-card");
+    await expect(card.locator(".reader-fb-quote")).toContainText(TARGET_PHRASE);
+    await expect(card.locator(".reader-fb-comment")).toContainText(comment);
   } finally {
     await readerContext.close();
   }
 });
 
-test("author reply: Enter sends, Shift+Enter inserts a newline", async ({ page }) => {
+test("author reply: Enter makes a new line, Ctrl+Enter or the button sends", async ({ page }) => {
   // ── Author: book + chapter + beta link ───────────────────────────────────
   await registerNewUser(page);
   const bookId = await createBook(page, "Reply Keys Novel");
@@ -202,47 +196,57 @@ test("author reply: Enter sends, Shift+Enter inserts a newline", async ({ page }
   // No replies yet.
   await expect(replies).toHaveCount(0);
 
-  // ── Shift+Enter: inserts a newline, does NOT submit (real textarea) ──────
-  // This half holds regardless of the rinch version: Shift+Enter is explicitly
-  // left alone by rinch's keydown interceptor, so the browser's default newline
-  // insertion applies and no submit fires.
+  const persisted = async () =>
+    ((await (await page.request.get(`/api/books/${bookId}/feedback`)).json()) as { replies: { content: string }[] }[])[0].replies
+      .map((r) => r.content);
+  const height = async () => (await textarea.boundingBox())!.height;
+
+  // Enter is a line of the reply, and the field grows with it.
+  const one = await height();
   await textarea.click();
   await textarea.pressSequentially("line one");
-  await textarea.press("Shift+Enter");
-  await textarea.pressSequentially("line two");
-
-  // The newline landed in the textarea value…
-  await expect(textarea).toHaveValue("line one\nline two");
-  // …and nothing was submitted (still zero replies, server-side too).
-  await expect(replies).toHaveCount(0);
-  {
-    const resp = await page.request.get(`/api/books/${bookId}/feedback`);
-    const list = (await resp.json()) as Array<{ replies: unknown[] }>;
-    expect(list[0].replies).toHaveLength(0);
-  }
-
-  // ── Enter: submits the reply and suppresses the newline (real textarea) ──
-  // rinch's document-level keydown handler fires the nearest ancestor's
-  // `data-onsubmit` on Enter (no Shift), preventing the newline. Pressing Enter
-  // in the still-focused reply textarea therefore sends the multi-line reply.
   await textarea.press("Enter");
+  await textarea.press("Enter");
+  await textarea.pressSequentially("line two");
+  await textarea.press("Enter");
+  await expect(textarea).toHaveValue("line one\n\nline two\n");
+  expect(await height()).toBeGreaterThan(one + 20);
+  await expect(item).toContainText("Ctrl+Enter to send");
+  await expect(replies).toHaveCount(0);
+  expect(await persisted()).toEqual([]);
 
-  // The reply (multi-line content) now appears in the item's replies…
+  // Sent as it was written but for the blank lines at its ends, once, and shown in its lines.
+  await textarea.press("Control+Enter");
+  await textarea.press("Control+Enter");
   await expect(replies).toHaveCount(1);
-  await expect(replies.first()).toContainText("line one");
-  await expect(replies.first()).toContainText("line two");
-  // …the reply persisted server-side…
-  await expect
-    .poll(async () => {
-      const resp = await page.request.get(`/api/books/${bookId}/feedback`);
-      const list = (await resp.json()) as Array<{
-        replies: Array<{ content: string }>;
-      }>;
-      return list[0]?.replies?.[0]?.content ?? "";
-    })
-    .toBe("line one\nline two");
-  // …and the textarea cleared after a successful send.
-  await expect(item.locator(".feedback-reply-input textarea")).toHaveValue("");
+  expect(await replies.first().innerText()).toMatch(/: line one\n\nline two$/);
+  await expect(textarea).toHaveValue("");
+  await expect.poll(height).toBe(one);
+  expect(await persisted()).toEqual(["line one\n\nline two"]);
+
+  // Nothing but blanks is not sent; one that could not be is in the field again, before
+  // what was begun meanwhile.
+  await textarea.fill(" \n ");
+  await textarea.press("Control+Enter");
+  await expect(textarea).toHaveValue(" \n ");
+  await page.route("**/replies", async (route) => {
+    await new Promise((r) => setTimeout(r, 1000));
+    await route.abort();
+  });
+  await textarea.fill("Lost?");
+  await item.locator(".feedback-reply-input button").click();
+  await textarea.fill("Next");
+  await expect(textarea).toHaveValue("Lost?\n\nNext");
+  await page.unroute("**/replies");
+  expect(await persisted()).toHaveLength(1);
+
+  // The Beta readers pane has the same field, and shows the same lines.
+  await openBetaReadersPane(page);
+  const listed = page.locator(".feedback-card", { hasText: "Is the lake symbolic here?" }).last();
+  expect(await listed.locator(".feedback-reply").first().innerText()).toMatch(/: line one\n\nline two$/);
+  await listed.locator("textarea").fill("From here");
+  await listed.locator("textarea").press("Control+Enter");
+  await expect.poll(persisted).toEqual(["line one\n\nline two", "From here"]);
 });
 
 test("two readers of one manuscript: each hears only their own comments live, the author both", async ({

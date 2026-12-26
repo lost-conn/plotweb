@@ -19,6 +19,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     "add_review_comment",
     "book_outline",
     "create_note",
+    "edit_note_text",
     "list_books",
     "list_feedback",
     "list_notes",
@@ -273,7 +274,8 @@ async fn initialize_then_the_exact_tool_set() {
     let instructions = init["instructions"].as_str().expect("instructions");
     assert!(instructions.contains("cannot write"), "{instructions}");
     assert!(instructions.contains("exact"), "{instructions}");
-    assert!(instructions.contains("Note bodies cannot be edited"), "{instructions}");
+    assert!(instructions.contains("cannot rewrite a whole note"), "{instructions}");
+    assert!(instructions.contains("Notes have no version history"), "{instructions}");
 
     // Stateless: no session id handed out, and none needed for the next call.
     let listed = rpc(&mut app, &token, "tools/list", json!({})).await;
@@ -297,7 +299,8 @@ async fn initialize_then_the_exact_tool_set() {
             assert_eq!(ann["readOnlyHint"], true, "{name}: {ann}");
         } else {
             assert_eq!(ann["readOnlyHint"], false, "{name}: {ann}");
-            assert_eq!(ann["destructiveHint"], false, "{name}: {ann}");
+            // Only a replaced passage of a note cannot be got back.
+            assert_eq!(ann["destructiveHint"], json!(name == "edit_note_text"), "{name}: {ann}");
         }
         // Nothing an agent can send is a chapter body or a note body edit.
         let props = t["inputSchema"]["properties"].as_object().cloned().unwrap_or_default();
@@ -1572,7 +1575,8 @@ async fn the_agent_reads_searches_and_comments_in_a_second_manuscript() {
     let listed = call_ok(&mut app, &token, "list_feedback", json!({ "book_id": book })).await;
     assert_eq!(listed["feedback"][0]["chapter_title"], json!("Low water"), "{listed}");
     let rail = app.get(&format!("/api/books/{book}/feedback")).await;
-    assert!(rail.json.as_array().unwrap().iter().any(|f| f["chapter_id"] == json!("t1")), "{}", rail.json);
+    let left = rail.json.as_array().unwrap().iter().find(|f| f["chapter_id"] == json!("t1")).expect("in the rail");
+    assert!(left["anchor"]["start"].is_string(), "its place is kept as a reader's is: {left}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1803,4 +1807,356 @@ async fn only_an_unlimited_token_of_an_inbox_account_has_the_report_tools() {
     // Taken off the list, the token loses the tools at once.
     app.state().inbox.set("");
     assert_eq!(tool_names(&mut app, &inbox).await, EXPECTED_TOOLS);
+}
+
+// ── Writing in a note (`edit_note_text`) ────────────────────────────────────
+
+/// A device's copy of a body, speaking the body protocol as the client does.
+struct Device(yrs::Doc);
+
+impl Device {
+    async fn holding(app: &mut TestApp, book: &str, doc: &str) -> Device {
+        let (status, bytes) = app.get_bytes(&format!("/api/books/{book}/sync/{doc}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let device = Device(yrs::Doc::new());
+        device.take(&bytes);
+        device
+    }
+
+    fn take(&self, bytes: &[u8]) {
+        use yrs::{updates::decoder::Decode, Transact};
+        self.0.transact_mut().apply_update(yrs::Update::decode_v1(bytes).unwrap()).unwrap();
+    }
+
+    /// Type: the document reads `content` now, recorded as an edit and not sent.
+    fn types(&self, content: &str) {
+        use yrs::{ReadTxn, StateVector, Transact};
+        let held = self.0.transact().encode_state_as_update_v1(&StateVector::default());
+        self.take(&plotweb_crdt::apply_content(&held, content, BodyKind::Note).unwrap());
+    }
+
+    /// One exchange, both ways.
+    async fn syncs(&self, app: &mut TestApp, book: &str, doc: &str) {
+        use yrs::updates::{decoder::Decode, encoder::Encode};
+        use yrs::{ReadTxn, StateVector, Transact};
+        let ours = self.0.transact().state_vector().encode_v1();
+        let uri = format!("/api/books/{book}/sync/{doc}");
+        let (status, framed) = app.post_bytes(&uri, &ours).await;
+        assert_eq!(status, StatusCode::OK, "same history: {}", String::from_utf8_lossy(&framed));
+        let len = u32::from_le_bytes(framed[0..4].try_into().unwrap()) as usize;
+        self.take(&framed[4..4 + len]);
+        let theirs = StateVector::decode_v1(&framed[4 + len..]).unwrap();
+        let update = self.0.transact().encode_diff_v1(&theirs);
+        let (status, reply) = app.post_bytes(&format!("{uri}/update"), &update).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&reply));
+    }
+
+    fn reads(&self) -> Value {
+        use yrs::{ReadTxn, StateVector, Transact};
+        let held = self.0.transact().encode_state_as_update_v1(&StateVector::default());
+        serde_json::from_str(&plotweb_crdt::materialize_body(&held).unwrap()).unwrap()
+    }
+}
+
+/// The stored body, as editor JSON.
+fn stored(app: &TestApp, doc: &str) -> Value {
+    let bytes = plotweb_server::sync::canonical_snapshot(app.crdt_dir(), doc).unwrap().expect("a body");
+    serde_json::from_str(&plotweb_crdt::materialize_body(&bytes).unwrap()).unwrap()
+}
+
+/// Every byte the store holds under `prefix`.
+fn everything(app: &TestApp, prefix: &str) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut keys = plotweb_server::sync::store_list(app.crdt_dir(), prefix).unwrap();
+    keys.sort();
+    keys.into_iter()
+        .map(|k| {
+            let bytes = plotweb_server::sync::store_get(app.crdt_dir(), &k).unwrap();
+            (k, bytes)
+        })
+        .collect()
+}
+
+/// A nested project (`tree_book`) and a note "Tides" holding `body` (Markdown), with a
+/// token: (app, book, chapter, note, token).
+async fn note_to_write_in(body: &str) -> (TestApp, String, String, String, String) {
+    let mut app = TestApp::new_frozen().await;
+    let (book, ch, _) = tree_book(&mut app, true).await;
+    let token = mint(&mut app, "Claude", Value::Null).await;
+    let made = call_ok(&mut app, &token, "create_note", json!({ "book_id": book, "title": "Tides", "body": body })).await;
+    let note = made["created"]["id"].as_str().unwrap().to_string();
+    (app, book, ch, note, token)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_adds_to_a_note_and_its_links_and_date_follow() {
+    let (mut app, book, ch, note, token) = note_to_write_in("Twice a day.\n\n- salt\n- rope").await;
+    let doc = format!("note:{note}");
+    let before = stored(&app, &doc);
+    let times = |app: &TestApp| {
+        let store = rinch_storage::FsStore::open(app.crdt_dir().clone()).unwrap();
+        plotweb_server::sync::read_manifest(&store, &doc).unwrap().unwrap()
+    };
+    let was = times(&app);
+    let mut heard = app.state().broadcaster.subscribe(&plotweb_server::ws::author_channel(&book));
+    let mut shared = app.state().broadcaster.subscribe(&book);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    let done = call_ok(
+        &mut app,
+        &token,
+        "edit_note_text",
+        json!({ "book_id": book, "note_id": note, "append": "Told in @The-Lighthouse.\n\n**Ask** Ada." }),
+    )
+    .await;
+    assert_eq!(done["appended"], "Told in @The-Lighthouse.\n\nAsk Ada.", "{done}");
+
+    let after = stored(&app, &doc);
+    let blocks = after["content"].as_array().unwrap();
+    assert_eq!(blocks[..2], before["content"].as_array().unwrap()[..], "what was there is as it was");
+    assert_eq!(blocks[3]["content"][0]["marks"][0]["type"], "bold");
+    let read = texts(&call(&mut app, &token, "read_note", json!({ "book_id": book, "note_id": note })).await);
+    assert!(read[1].ends_with("Told in @The-Lighthouse.\n\nAsk Ada."), "{read:?}");
+
+    // The same document, edited: its history goes on, and "edited" moves.
+    let now = times(&app);
+    assert_eq!((&now.lineage, now.epoch), (&was.lineage, was.epoch));
+    assert!(now.updated_at > was.updated_at, "{:?} then {:?}", was.updated_at, now.updated_at);
+    // The link index is in step at once.
+    let (project, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let links = project.tree().record(&note).unwrap().facets.links.clone().unwrap();
+    assert!(links.mentions.iter().any(|e| e.points_at(plotweb_common::LinkTarget::Chapter, &ch)), "{links:?}");
+    // The author is told, on their own channel only.
+    let said: Value = serde_json::from_str(&heard.try_recv().unwrap()).unwrap();
+    assert_eq!(said, json!({ "type": "NoteWrittenByAgent", "note_id": note, "title": "Tides", "by": "Claude" }));
+    assert!(shared.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_replaces_one_passage_and_nothing_around_it() {
+    let (mut app, book, _, note, token) =
+        note_to_write_in("## Harbour\n\nThe tide turns **twice a day** at the *old* mole.\n\n- salt\n- rope and tar").await;
+    let doc = format!("note:{note}");
+    let mut wanted = stored(&app, &doc);
+    for (quote, with, now) in [
+        ("turns twice  a\nday at", "turns twice each day at", "The tide turns twice each day at the old mole."),
+        ("rope", "rope, twine", "rope, twine and tar"),
+    ] {
+        let done = call_ok(
+            &mut app,
+            &token,
+            "edit_note_text",
+            json!({ "book_id": book, "note_id": note, "replace": { "quote": quote, "with": with } }),
+        )
+        .await;
+        assert_eq!(done["paragraph_now"], now, "{done}");
+    }
+    wanted["content"][1]["content"][1]["text"] = json!("twice each day");
+    wanted["content"][2]["content"][1]["content"][0]["content"][0]["text"] = json!("rope, twine and tar");
+    assert_eq!(stored(&app, &doc), wanted);
+}
+
+/// The author types in the note on a device that has not sent it yet, while the agent
+/// writes in the same paragraph and at the end: every word of both is there afterwards,
+/// on the device and on the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agents_edit_and_a_devices_unsent_typing_both_stay() {
+    let (mut app, book, _, note, token) = note_to_write_in("The tide turns twice a day.\n\nRest.").await;
+    let doc = format!("note:{note}");
+    let device = Device::holding(&mut app, &book, &doc).await;
+    device.types(&doc_json(&["The tide turns twice a day, Ada says.", "Rest."]));
+    device.types(&doc_json(&["The tide turns twice a day, Ada says.", "Rest.", "A line of mine."]));
+
+    for edit in [
+        json!({ "replace": { "quote": "twice a day", "with": "twice each day" } }),
+        json!({ "append": "Ask Bo." }),
+    ] {
+        let mut args = json!({ "book_id": book, "note_id": note });
+        args.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
+        call_ok(&mut app, &token, "edit_note_text", args).await;
+    }
+    device.syncs(&mut app, &book, &doc).await;
+    assert_eq!(device.reads(), stored(&app, &doc), "converged");
+    let mut lines: Vec<String> = device.reads()["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["content"].as_array().unwrap().iter().map(|t| t["text"].as_str().unwrap()).collect())
+        .collect();
+    lines[2..].sort();
+    assert_eq!(lines, ["The tide turns twice each day, Ada says.", "Rest.", "A line of mine.", "Ask Bo."]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_agent_edits_at_once_both_land() {
+    let (app, book, _, note, _) = note_to_write_in("Twice a day.").await;
+    let edit = |text: &str| {
+        plotweb_server::note_text::edit(
+            app.state(),
+            &book,
+            &note,
+            plotweb_crdt::NoteTextEdit::Append { blocks: doc_json(&[text]) },
+            "Claude",
+        )
+    };
+
+    let (a, b) = tokio::join!(edit("One."), edit("Two."));
+    a.unwrap();
+    b.unwrap();
+    let text = stored(&app, &format!("note:{note}")).to_string();
+    assert!(text.contains("One.") && text.contains("Two.") && text.contains("Twice a day."), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_note_edit_changes_nothing_and_says_why() {
+    let (mut app, book, ch, note, token) = note_to_write_in("The tide turns. The tide waits.\n\nRest.").await;
+    let doc = format!("note:{note}");
+    // A cut scene in the notes and an excluded one, by their role.
+    common::edit_project(&app, &book, |p| {
+        use plotweb_common::tree::{NodeId, Role, NOTES_ROOT};
+        for (id, parent, excluded) in [("cut", NOTES_ROOT, false), ("aside", ch.as_str(), true)] {
+            let mut scene = common::node(id, "A scene", Some(&format!("node:{id}")));
+            scene.role = Some(Role("Scene".into()));
+            scene.excluded = excluded;
+            p.create_at(scene, &NodeId::new(parent), 0).unwrap();
+        }
+    });
+    for id in ["cut", "aside"] {
+        common::write_body(&app, &book, &format!("node:{id}"), &doc_json(&["Prose set aside."]));
+    }
+    let chapter = format!("chapter:{ch}");
+    let before = everything(&app, "");
+
+    let replace = |quote: &str, with: &str| json!({ "replace": { "quote": quote, "with": with } });
+    let long = "a ".repeat(10_001);
+    let cases = [
+        (note.as_str(), replace("The ebb", "x"), "not in this note"),
+        (note.as_str(), replace("The tide", "x"), "2 times"),
+        (note.as_str(), replace("waits. Rest.", "x"), "more than one paragraph"),
+        (note.as_str(), replace(" ", "x"), "quote is empty"),
+        (note.as_str(), replace("turns", "one\n\ntwo"), "one line"),
+        (note.as_str(), replace("turns", &"x".repeat(4_001)), "with is too long"),
+        (note.as_str(), replace(&"x".repeat(2_001), "x"), "quote is too long"),
+        (note.as_str(), json!({ "append": long }), "append is too long"),
+        (note.as_str(), json!({ "append": "  \n " }), "no text"),
+        (note.as_str(), json!({ "append": "Rest." }), "already holds this text"),
+        (note.as_str(), json!({}), "exactly one"),
+        (note.as_str(), json!({ "append": "x", "replace": { "quote": "Rest.", "with": "x" } }), "exactly one"),
+        // Nothing inside a manuscript, nor a scene set aside; unknown nodes fail closed.
+        (ch.as_str(), json!({ "append": "Sneaky." }), "part of the manuscript"),
+        ("s1", json!({ "append": "Sneaky." }), "part of the manuscript"),
+        (book.as_str(), json!({ "append": "Sneaky." }), "part of the manuscript"),
+        ("cut", json!({ "append": "Sneaky." }), "not a note"),
+        ("aside", replace("Prose", "Sneaky"), "not a note"),
+        ("nope", json!({ "append": "Lost." }), "not in this book"),
+        (plotweb_common::tree::NOTES_ROOT, json!({ "append": "Lost." }), "not in this book"),
+    ];
+    for (id, edit, why) in cases {
+        let mut args = json!({ "book_id": book, "note_id": id });
+        args.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
+        let err = call_err(&mut app, &token, "edit_note_text", args.clone()).await;
+        assert!(err.contains(why), "{why}: {err}");
+    }
+    assert_eq!(everything(&app, ""), before, "nothing in the store moved");
+
+    // The rule holds by itself too, on the tree the write reads under its lock.
+    for id in [ch.as_str(), "s1", "cut", "aside", "nope"] {
+        let edit = plotweb_crdt::NoteTextEdit::Append { blocks: doc_json(&["Sneaky."]) };
+        plotweb_server::note_text::edit(app.state(), &book, id, edit, "Claude").await.unwrap_err();
+    }
+    assert_eq!(everything(&app, ""), before);
+    assert!(stored(&app, &chapter).to_string().contains("lantern"));
+
+    // Another account's book, and one outside the token's scope: not found.
+    let other = app.create_book("Elsewhere").await;
+    let scoped = mint(&mut app, "scoped", json!([other])).await;
+    let args = json!({ "book_id": book, "note_id": note, "append": "Hello." });
+    assert_eq!(call_err(&mut app, &scoped, "edit_note_text", args.clone()).await, "book not found");
+    app.logout_local();
+    app.register("mallory", "hunter2hunter2").await;
+    let theirs = mint(&mut app, "theirs", Value::Null).await;
+    assert_eq!(call_err(&mut app, &theirs, "edit_note_text", args).await, "book not found");
+    assert!(!stored(&app, &doc).to_string().contains("Hello."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_note_is_never_replaced_and_a_repeated_call_is_noticed() {
+    let (mut app, book, _, note, token) = note_to_write_in("Ada waits.").await;
+    let args = |edit: Value| {
+        let mut args = json!({ "book_id": book, "note_id": note });
+        args.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
+        args
+    };
+    for with in ["", "Something else."] {
+        let edit = args(json!({ "replace": { "quote": "Ada waits.", "with": with } }));
+        let err = call_err(&mut app, &token, "edit_note_text", edit).await;
+        assert!(err.contains("cannot be rewritten whole"), "{err}");
+    }
+    for edit in [
+        json!({ "append": "Ask Bo.\n\nAnd Cy." }),
+        json!({ "replace": { "quote": "Ada", "with": "Ada Reed" } }),
+        json!({ "replace": { "quote": "waits", "with": "sails" } }),
+    ] {
+        call_ok(&mut app, &token, "edit_note_text", args(edit.clone())).await;
+        let once = stored(&app, &format!("note:{note}"));
+        let err = call_err(&mut app, &token, "edit_note_text", args(edit)).await;
+        assert!(err.contains("nothing was changed") && err.contains("earlier call"), "{err}");
+        assert_eq!(stored(&app, &format!("note:{note}")), once);
+    }
+}
+
+/// Notes with no text yet: one made without a body (named, nothing stored) and one that
+/// names none at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_without_a_body_gets_one() {
+    let (mut app, book, _, _, token) = note_to_write_in("Elsewhere.").await;
+    let made = call_ok(&mut app, &token, "create_note", json!({ "book_id": book, "title": "Empty" })).await;
+    let empty = made["created"]["id"].as_str().unwrap().to_string();
+    common::edit_project(&app, &book, |p| {
+        p.create_at(common::node("bare", "Bare", None), &plotweb_common::tree::NodeId::new(plotweb_common::tree::NOTES_ROOT), 0)
+            .unwrap();
+    });
+    for id in [empty.as_str(), "bare"] {
+        let missing = json!({ "book_id": book, "note_id": id, "replace": { "quote": "a", "with": "b" } });
+        assert!(call_err(&mut app, &token, "edit_note_text", missing).await.contains("not in this note"));
+        call_ok(&mut app, &token, "edit_note_text", json!({ "book_id": book, "note_id": id, "append": "First words." })).await;
+        assert_eq!(stored(&app, &format!("note:{id}")), serde_json::from_str::<Value>(&doc_json(&["First words."])).unwrap());
+        let read = texts(&call(&mut app, &token, "read_note", json!({ "book_id": book, "note_id": id })).await);
+        assert_eq!(read[1], "First words.");
+        // A device may fetch it: the body is the book's.
+        Device::holding(&mut app, &book, &format!("note:{id}")).await;
+    }
+    let (project, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().record("bare").unwrap().body.as_deref(), Some("note:bare"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_body_that_is_unreadable_or_anothers_is_refused() {
+    let (mut app, book, _, note, token) = note_to_write_in("Twice a day.").await;
+    let doc = format!("note:{note}");
+    let args = json!({ "book_id": book, "note_id": note, "append": "More." });
+
+    // Another book's body, named by this book's note.
+    let owner = format!("_owners/{doc}");
+    let record = plotweb_server::sync::store_get(app.crdt_dir(), &owner).unwrap().unwrap();
+    plotweb_server::sync::store_put(app.crdt_dir(), &owner, br#"{"book":"other","since":"2026-01-01T00:00:00Z","how":"test"}"#)
+        .unwrap();
+    let before = everything(&app, "");
+    let err = call_err(&mut app, &token, "edit_note_text", args.clone()).await;
+    assert!(err.contains("another book"), "{err}");
+    assert_eq!(everything(&app, ""), before);
+    // An owner record that cannot be read.
+    plotweb_server::sync::store_put(app.crdt_dir(), &owner, b"junk").unwrap();
+    let before = everything(&app, "");
+    call_err(&mut app, &token, "edit_note_text", args.clone()).await;
+    assert_eq!(everything(&app, ""), before);
+    plotweb_server::sync::store_put(app.crdt_dir(), &owner, &record).unwrap();
+
+    // A body that does not read: never taken for an empty one.
+    let store = rinch_storage::FsStore::open(app.crdt_dir().clone()).unwrap();
+    let generation = plotweb_server::sync::read_manifest(&store, &doc).unwrap().unwrap().generation.unwrap();
+    plotweb_server::sync::store_put(app.crdt_dir(), &format!("{doc}/{generation}/snapshot"), b"not a document").unwrap();
+    let before = everything(&app, "");
+    let err = call_err(&mut app, &token, "edit_note_text", args).await;
+    assert!(err.contains("could not be read"), "{err}");
+    assert_eq!(everything(&app, ""), before);
 }

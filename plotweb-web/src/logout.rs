@@ -42,9 +42,10 @@
 //! removal from any other answer to a request made under an old session
 //! (`auth::keep_session_cookie`).
 //!
-//! On the desktop app the session cookie lives in the app's own (in-memory) cookie jar, so
-//! a sign-out the server did not hear empties the jar instead: the session is left on the
-//! server with nobody holding it.
+//! On the desktop app the session cookie lives in the app's own (in-memory) cookie jar, and
+//! for a remembered sign-in in a file (`crate::kept_session`), which is removed as the
+//! sign-out is asked for. So a sign-out the server did not hear empties the jar instead: the
+//! session is left on the server with nobody holding it.
 //!
 //! Nothing stored on the device is touched either way: unsent work stays stored and
 //! marked, and goes to its book once its owner signs in again.
@@ -216,6 +217,7 @@ fn send(store: AppStore, on_done: impl FnOnce(bool) + 'static) {
         set_mark(Mark::Sending, false);
         let ended = session_ended(&result);
         if ended {
+            api::let_session_go();
             set_pending(false);
             cancel_retry();
             TRIES.with(|t| t.set(0));
@@ -234,6 +236,8 @@ fn send(store: AppStore, on_done: impl FnOnce(bool) + 'static) {
 /// lets go of the account whatever the server answers; if it did not answer, the sign-in
 /// page says so and the sign-out is sent again until it is heard.
 pub(crate) fn sign_out(store: AppStore) {
+    // Nor does this device open the account again by itself (`session`).
+    crate::session::signing_out();
     // Owed from before it is sent: a reload while it is on its way still ends it.
     set_pending(true);
     // A sign-out already on its way (a second click, sent again on coming back online)
@@ -253,8 +257,8 @@ pub(crate) fn sign_out(store: AppStore) {
 fn unheard(store: AppStore) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // The app's own cookie jar holds the session: emptied, nobody holds it.
-        rinch_http::clear_cookies();
+        // The app itself holds the session: once it lets go, nobody does.
+        api::let_session_go();
         set_pending(false);
     }
     rinch_core::untracked(|| store.logout_unconfirmed.set(true));

@@ -54,7 +54,9 @@ pub fn register_page() -> NodeHandle {
                 crate::logout::sign_in_answered(store);
                 match result {
                     Ok(user) => {
-                        crate::account::set_user(store, Some(user));
+                        // The server keeps a registration's session as it does a remembered one's.
+                        // The app itself keeps one between launches only if asked to.
+                        crate::session::signed_in(store, user, cfg!(target_arch = "wasm32"));
                         router::navigate(Route::Dashboard);
                     }
                     Err(e) => {

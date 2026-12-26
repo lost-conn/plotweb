@@ -967,6 +967,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                 span { class: "bsec-label", "Notes" }
                 span { class: "bsec-count", {move || store.binder.get().map(|v| v.notes_count.to_string()).unwrap_or_default()} }
                 {tools::header_button(__scope, "tool-timeline", "Timeline", TablerIcon::Timeline, move || tools::timeline(state, store))}
+                {tools::header_button(__scope, "tool-connections", "Connections", TablerIcon::Affiliate, move || tools::connections(state, store))}
                 {tools::header_button(__scope, "tool-new-note", "New note", TablerIcon::Plus, move || {
                     create_and_rename(state, store, NOTES_ROOT, NewNode::Note, "Untitled note")
                 })}
@@ -1019,7 +1020,7 @@ pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: A
     rsx! {
         div {
             // Above a phone's switcher, never over it (P10f).
-            class: {move || match (state.split, super::stage::switcher_shown(state, store, super::stage::Switcher::Stops)) {
+            class: {move || match (state.split, super::stage::switcher_shown(state, super::stage::Switcher::Stops)) {
                 (false, false) => "binder-toast",
                 (false, true) => "binder-toast above-stops",
                 // The page's own, over the panes: with split panes on it is not in the binder.

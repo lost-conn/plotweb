@@ -680,7 +680,7 @@ async fn a_decided_book_is_not_read_again_until_its_project_is_written() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_p7_build_still_syncs_a_binder_book_after_the_card() {
     use plotweb_common::client::{BINDER_SCHEMA, CARD_SCHEMA, CLIENT_SCHEMA, MANUSCRIPTS_SCHEMA};
-    assert_eq!((BINDER_SCHEMA, CARD_SCHEMA, MANUSCRIPTS_SCHEMA, CLIENT_SCHEMA), (4, 5, 6, 6));
+    assert_eq!((BINDER_SCHEMA, CARD_SCHEMA, MANUSCRIPTS_SCHEMA), (4, 5, 6));
     assert_eq!(plotweb_server::binder::REQUIRED_SCHEMA, BINDER_SCHEMA, "the card requires nothing new");
 
     let (mut app, a, _) = two_books().await;

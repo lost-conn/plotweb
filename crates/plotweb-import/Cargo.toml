@@ -8,4 +8,5 @@ quick-xml = "0.37"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 thiserror.workspace = true
 rinch-editor-core.workspace = true
+plotweb-text = { workspace = true }
 serde_json.workspace = true

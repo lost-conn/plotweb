@@ -36,6 +36,7 @@ use crate::store::AppStore;
 
 use super::super::BookPane;
 use super::super::binder::{self, Undo};
+use super::super::kept_here;
 use super::super::ribbon::{self, Nest};
 use super::super::scene_nav;
 use super::super::stage::{self, How};
@@ -108,28 +109,13 @@ fn kept_key(book: &str) -> String {
 
 /// Take up the timeline where this device left it, as the page opens.
 pub(in crate::pages::book) fn restore(state: BookState) {
-    let book = state.bid_signal.get();
-    let take = move |text: Option<String>| {
-        let Some(kept) = text.and_then(|t| serde_json::from_str::<Kept>(&t).ok()) else { return };
+    kept_here::find(kept_key(&state.bid_signal.get()), move |text| {
+        let Ok(kept) = serde_json::from_str::<Kept>(&text) else { return };
         // Never over what the author has done since the page opened.
         if state.live() && state.timeline.window.get().is_none() && state.timeline.folded.with(|f| f.is_empty()) {
             state.timeline.window.set(kept.window);
             state.timeline.folded.set(kept.folded);
         }
-    };
-    #[cfg(target_arch = "wasm32")]
-    take(
-        crate::platform::window()
-            .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|s| s.get_item(&kept_key(&book)).ok().flatten()),
-    );
-    #[cfg(not(target_arch = "wasm32"))]
-    crate::local_store::spawn(async move {
-        let stored = match crate::local_store::backend().await {
-            Ok(backend) => backend.get(&kept_key(&book)).await.ok().flatten(),
-            Err(_) => None,
-        };
-        take(stored.and_then(|bytes| String::from_utf8(bytes).ok()));
     });
 }
 
@@ -150,17 +136,9 @@ fn remember(state: BookState) {
                 return;
             }
             let kept = Kept { window: state.timeline.window.get(), folded: state.timeline.folded.get() };
-            let (Ok(text), key) = (serde_json::to_string(&kept), kept_key(&state.bid_signal.get())) else { return };
-            #[cfg(target_arch = "wasm32")]
-            if let Some(s) = crate::platform::window().and_then(|w| w.local_storage().ok().flatten()) {
-                let _ = s.set_item(&key, &text);
+            if let Ok(text) = serde_json::to_string(&kept) {
+                kept_here::keep(kept_key(&state.bid_signal.get()), text);
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            crate::local_store::spawn(async move {
-                if let Ok(backend) = crate::local_store::backend().await {
-                    let _ = backend.put(&key, text.as_bytes()).await;
-                }
-            });
         })
     });
 }

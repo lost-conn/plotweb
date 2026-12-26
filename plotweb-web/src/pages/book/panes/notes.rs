@@ -110,8 +110,10 @@ fn fetch_note(state: BookState, store: AppStore, pane: PaneState, note_id: Strin
     let bid = state.bid_signal.get();
     let request = pane.begin_request();
     let bid_open = bid.clone();
-    api::get::<Note>(
+    let stored = crate::local_book::named_body(&bid, &note_id);
+    api::get_text::<Note>(
         &format!("/api/books/{}/notes/{}", bid, note_id),
+        stored,
         move |result| {
             if !state.live() {
                 return;
@@ -129,6 +131,7 @@ fn fetch_note(state: BookState, store: AppStore, pane: PaneState, note_id: Strin
             }
             // As for a chapter (`chapters::fetch_chapter`).
             let unreadable = rinch_core::untracked(|| crate::unreadable::is(&note_id));
+            let from_device = result.is_err();
             let result = match result {
                 Err(_) if unreadable || crate::local_book::is_project(&bid_open) => store
                     .notes
@@ -198,7 +201,9 @@ fn fetch_note(state: BookState, store: AppStore, pane: PaneState, note_id: Strin
                     handle.clone(),
                     bid.clone(),
                     note_id.clone(),
-                    (!unreadable).then(|| note.content.clone()),
+                    // As for a chapter: a note known only from the project's document has
+                    // text of its own, or none that is known here.
+                    (!unreadable && !(from_device && note.created_at.is_empty())).then(|| note.content.clone()),
                 );
                 if pane.heading_edited() {
                     surface::schedule_note_save(state, store, pane);

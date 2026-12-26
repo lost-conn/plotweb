@@ -11,6 +11,7 @@ pulldown-cmark = { version = "0.13.4", default-features = false, features = ["ht
 docx-rs = "0.4.20"
 epub-builder = "0.8.3"
 rinch-editor-core.workspace = true
+plotweb-text = { workspace = true }
 serde_json.workspace = true
 
 [dev-dependencies]

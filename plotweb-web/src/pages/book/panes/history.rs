@@ -83,6 +83,9 @@ fn render_aside(__scope: &mut RenderScope, oid: Signal<String>, history_aside: S
     }
 }
 
+/// History says this, and why, when its versions did not come.
+const NOT_SHOWN: &str = "Versions are kept on the server, and could not be fetched.";
+
 /// Entries the server returns per page.
 const PAGE: usize = 50;
 
@@ -118,6 +121,8 @@ pub struct HistoryLists {
     archive_more: Signal<bool>,
     /// The author asked to see the archive.
     archive_shown: Signal<bool>,
+    /// Why what was asked for last did not come. Versions are kept on the server only.
+    failed: Signal<Option<String>>,
     /// The manuscript these versions are of (phase P, P9c, §2.7), as every history request
     /// names it: `None` for a project with one (its requests unchanged).
     pub ms: Signal<Option<String>>,
@@ -132,6 +137,7 @@ impl HistoryLists {
             archive: Signal::new(Vec::new()),
             archive_more: Signal::new(false),
             archive_shown: Signal::new(false),
+            failed: Signal::new(None),
             ms: Signal::new(None),
         }
     }
@@ -139,6 +145,20 @@ impl HistoryLists {
     /// `manuscript=` for the manuscript these versions are of, after `sep`.
     pub fn q(self, sep: char) -> String {
         super::super::open_ms::query(self.ms.get().as_deref(), sep)
+    }
+
+    /// What was asked for came, or why it did not.
+    fn said<T>(self, result: Result<T, api::ApiError>) -> Option<T> {
+        match result {
+            Ok(answer) => {
+                self.failed.set_if_changed(None);
+                Some(answer)
+            }
+            Err(e) => {
+                self.failed.set(Some(e.after(NOT_SHOWN)));
+                None
+            }
+        }
     }
 
     /// Whether an answer asked for manuscript `asked` still belongs in these lists: the
@@ -159,11 +179,12 @@ impl HistoryLists {
         self.archive.set(Vec::new());
         self.archive_more.set(false);
         self.archive_shown.set(false);
+        self.failed.set(None);
         let asked = ms.clone();
         api::get::<Vec<CommitInfo>>(
             &format!("/api/books/{bid}/history?archived=false&limit={PAGE}{q}"),
             move |result| {
-                if let Ok(list) = result {
+                if self.still_for(&asked) && let Some(list) = self.said(result) {
                     self.land_recent(&asked, list);
                 }
             },
@@ -201,7 +222,7 @@ impl HistoryLists {
                 if !self.still_for(&asked) {
                     return;
                 }
-                if let Ok(more) = result {
+                if let Some(more) = self.said(result) {
                     self.recent_more.set(has_more(more.len()));
                     self.recent.update(|list| list.extend(more));
                 }
@@ -220,7 +241,7 @@ impl HistoryLists {
                 if !self.still_for(&asked) {
                     return;
                 }
-                if let Ok(more) = result {
+                if let Some(more) = self.said(result) {
                     self.archive_more.set(has_more(more.len()));
                     self.archive.update(|list| list.extend(more));
                 }
@@ -290,7 +311,7 @@ fn render_history_commit(
                                 api::get::<Vec<Chapter>>(
                                     &format!("/api/books/{}/history/{}/chapters{q}", bid, oid),
                                     move |result| {
-                                        if let Ok(chapters) = result {
+                                        if let Some(chapters) = history.said(result) {
                                             preview_chapters.set(chapters);
                                         }
                                     },
@@ -345,7 +366,7 @@ fn render_history_commit(
                         {render_chapter_diff(__scope, ch_diff)}
                     }
 
-                    if preview_chapters.get().is_empty() && history_diff.get().is_none() {
+                    if preview_chapters.get().is_empty() && history_diff.get().is_none() && history.failed.get().is_none() {
                         Text { size: "sm", color: "dimmed", "Loading..." }
                     }
 
@@ -482,8 +503,8 @@ fn render_history_chapter_preview(
                                 if !preview_el.is_alive() {
                                     return;
                                 }
-                                if let Ok(full_ch) = result {
-                                    let html = crate::pages::editor_utils::sanitize_html(&crate::pages::editor_utils::content_to_display_html(&full_ch.content));
+                                if let Some(full_ch) = history.said(result) {
+                                    let html = crate::pages::editor_utils::content_to_show(&full_ch.content);
                                     // Setting `preview_content` queues the render of
                                     // the `if is_selected()` branch below, which
                                     // publishes the pane's handle. A callback is a
@@ -542,6 +563,7 @@ pub(in crate::pages::book) fn render(
         archive,
         archive_more,
         archive_shown,
+        failed,
         ms,
     } = history;
     // Its versions can be restored unless they are of a manuscript now in the trash.
@@ -591,7 +613,14 @@ pub(in crate::pages::book) fn render(
                 }
                 Space { h: "md" }
 
-                if recent.get().is_empty() && started.get().is_none() {
+                if failed.get().is_some() {
+                    div { id: "history-failed", role: "status",
+                        Text { size: "sm", {move || failed.get().unwrap_or_default()} }
+                    }
+                    Space { h: "sm" }
+                }
+
+                if recent.get().is_empty() && started.get().is_none() && failed.get().is_none() {
                     Text { color: "dimmed", "No history available." }
                 }
 

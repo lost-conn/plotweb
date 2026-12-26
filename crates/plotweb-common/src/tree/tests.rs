@@ -854,6 +854,11 @@ fn agent_tree() -> Tree {
     records.push(with_body(node("in-local", loc("local", "V", 1, "s")), "note:il"));
     records.push(with_body(node("s1", loc("c2", "V", 1, "s")), "node:s1"));
     records.push(with_body(node("orphan", loc("ghost", "V", 2, "y")), "node:o"));
+    // A scene cut to the notes, and one excluded where it stands.
+    records.push(with_role(with_body(node("cut", loc(NOTES_ROOT, "X", 1, "s")), "node:cut"), "Scene"));
+    let mut aside = with_role(with_body(node("aside", loc("c1", "W", 1, "s")), "node:aside"), "Scene");
+    aside.excluded = true;
+    records.push(aside);
     materialize(records)
 }
 
@@ -897,6 +902,12 @@ fn an_agent_may_not_touch_anything_a_reader_sees() {
         (AgentEdit::Rename { node: "m" }, included("m")),
         (AgentEdit::WriteBody { node: "c2" }, included("c2")),
         (AgentEdit::WriteBody { node: "s1" }, included("s1")),
+        (AgentEdit::WriteBody { node: "m" }, included("m")),
+        // A scene no reader sees is still prose; the root and unknown nodes fail closed.
+        (AgentEdit::WriteBody { node: "cut" }, AgentRefusal::SceneText("cut".into())),
+        (AgentEdit::WriteBody { node: "aside" }, AgentRefusal::SceneText("aside".into())),
+        (AgentEdit::WriteBody { node: "nope" }, AgentRefusal::NoSuchNode("nope".into())),
+        (AgentEdit::WriteBody { node: NOTES_ROOT }, AgentRefusal::NoSuchNode(NOTES_ROOT.into())),
         (AgentEdit::Move { node: "c1", parent: "m" }, included("c1")),
         (AgentEdit::Move { node: "s1", parent: "c1" }, included("s1")),
         (AgentEdit::Move { node: "c2", parent: NOTES_ROOT }, included("c2")),

@@ -7,6 +7,7 @@
 //! seeds, written nowhere. So there is one tree-walking path per surface, not a tree
 //! path beside a chapter-list path, and a flat book reads identically either way.
 
+use plotweb_common::text_preset::Looks;
 use plotweb_common::tree::cards::Status;
 use plotweb_common::tree::{self, FlowSection, Kind, NodeId, NodeRecord, Section, Tree};
 
@@ -41,6 +42,9 @@ pub struct ManuscriptView {
     /// The project's scene status list (P8; the starting list for a `book:` book, which
     /// has no cards).
     pub statuses: Vec<Status>,
+    /// How the text of each of the project's presets looks ([`super::presets`]; none for a
+    /// `book:` book).
+    pub presets: Looks,
     /// The project's primary manuscript ([`primary_manuscript`]), whatever this view
     /// reads: what [`Self::legacy_view`] serves.
     pub primary: Option<NodeId>,
@@ -70,6 +74,7 @@ impl ManuscriptView {
             tree,
             notes_left_out: false,
             statuses: project.statuses(),
+            presets: super::presets::looks(project),
         }
     }
 
@@ -162,6 +167,7 @@ impl ManuscriptView {
             tree: tree::materialize(records),
             notes_left_out,
             statuses: tree::cards::starting_statuses(),
+            presets: Looks::new(),
         })
     }
 

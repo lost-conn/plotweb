@@ -888,19 +888,25 @@ pub(crate) fn set_word_goal(book_id: &str, root: &str, goal: &plotweb_common::wo
 }
 
 /// Change what manuscript `root`'s new beta links start from, as this device's copy holds
-/// it now (one native change, synced as `project:`).
+/// it now (one native change, synced as `project:`); `change` is given the project's tree.
 pub(crate) fn change_link_defaults(
     book_id: &str,
     root: &str,
-    change: impl FnOnce(&mut plotweb_common::link_defaults::LinkDefaults),
+    change: impl FnOnce(&plotweb_common::tree::Tree, &mut plotweb_common::link_defaults::LinkDefaults),
 ) -> bool {
     use plotweb_crdt::project::link_defaults;
     edit(book_id, |p| {
         let mut want = link_defaults::defaults(p, root);
-        change(&mut want);
+        change(&p.tree(), &mut want);
         link_defaults::set(p, root, &want)
     })
     .is_some()
+}
+
+/// Turn manuscript `root`'s spellcheck on or off (one native change, synced as
+/// `project:`).
+pub(crate) fn set_spellcheck(book_id: &str, root: &str, on: bool) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::spellcheck::set(p, root, on)).is_some()
 }
 
 /// A new entity note titled `title` at the end of the notes (as `$` makes one), named

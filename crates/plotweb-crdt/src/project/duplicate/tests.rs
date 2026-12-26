@@ -247,13 +247,46 @@ fn a_draft_takes_the_word_goal_and_none_of_the_progress() {
 #[test]
 fn a_draft_takes_what_new_links_start_from() {
     use crate::project::link_defaults;
-    use plotweb_common::link_defaults::LinkDefaults;
+    use plotweb_common::link_defaults::{LinkDefaults, StartLimit};
     let mut p = salt();
-    let want = LinkDefaults { limit: Some(2), pinned: true };
+    let want = LinkDefaults { limit: StartLimit::First(2), pinned: true };
     p.change(|p| link_defaults::set(p, "b", &want)).unwrap();
     let cp = plan(&p.tree(), "b", "d", fresh_ids()).unwrap();
     apply(&mut p, |p| duplicate(p, &cp, "Draft", "2026-12-21T09:30:00Z", &BTreeMap::new())).unwrap();
     assert_eq!(link_defaults::defaults(&p, "d"), want);
     p.change(|p| link_defaults::set(p, "d", &LinkDefaults::default())).unwrap();
     assert_eq!(link_defaults::defaults(&p, "b"), want, "each its own");
+}
+
+#[test]
+fn a_drafts_new_links_stop_at_the_copy_of_the_node() {
+    use crate::project::link_defaults;
+    use plotweb_common::link_defaults::{LinkDefaults, StartLimit};
+    let up_to = |node: &str| LinkDefaults { limit: StartLimit::UpTo { node: node.into(), beside: 1 }, pinned: false };
+    let mut p = salt();
+    let chapter = p.tree().children("b")[0].0.clone();
+    p.change(|p| link_defaults::set(p, "b", &up_to(&chapter))).unwrap();
+    let cp = plan(&p.tree(), "b", "d", fresh_ids()).unwrap();
+    apply(&mut p, |p| duplicate(p, &cp, "Draft", "2026-12-21T09:30:00Z", &BTreeMap::new())).unwrap();
+    assert_eq!(link_defaults::defaults(&p, "d"), up_to(cp.ids[&NodeId::from(chapter.as_str())].as_str()));
+    // One that is not in the manuscript names the same node, which is not in the draft either.
+    p.change(|p| link_defaults::set(p, "b", &up_to("gone"))).unwrap();
+    let mut ids = fresh_ids();
+    let cp = plan(&p.tree(), "b", "e", || format!("e{}", ids())).unwrap();
+    apply(&mut p, |p| duplicate(p, &cp, "Draft 2", "2026-12-21T09:30:00Z", &BTreeMap::new())).unwrap();
+    assert_eq!(link_defaults::defaults(&p, "e"), up_to("gone"));
+}
+
+#[test]
+fn a_draft_takes_the_spellcheck_switch() {
+    use crate::project::spellcheck;
+    for on in [false, true] {
+        let mut p = salt();
+        p.change(|p| spellcheck::set(p, "b", on)).unwrap();
+        let cp = plan(&p.tree(), "b", "d", fresh_ids()).unwrap();
+        apply(&mut p, |p| duplicate(p, &cp, "Draft", "2026-12-21T09:30:00Z", &BTreeMap::new())).unwrap();
+        assert_eq!(spellcheck::on(&p, "d"), on);
+        p.change(|p| spellcheck::set(p, "d", !on)).unwrap();
+        assert_eq!(spellcheck::on(&p, "b"), on, "each its own");
+    }
 }

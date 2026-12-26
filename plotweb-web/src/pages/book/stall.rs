@@ -43,6 +43,10 @@
 //!    says that: **"Unsaved — couldn't be opened for saving"**, and to copy it and open
 //!    it again. Said whether or not the book syncs here: it is this device's copy that
 //!    is missing.
+//!
+//! 4. **A change to it cannot be shown here** (a newer build made it, on another device or
+//!    in another tab): the editor takes no typing from then on, since none would be stored,
+//!    and says so (`local_store::check_editable`).
 
 use rinch_core::Signal;
 
@@ -66,7 +70,7 @@ thread_local! {
 /// `content` and a collab refusal costs nothing but the local-first cache.
 fn reason(surface: SurfaceId, handle: &EditorHandle, book_id: &str) -> Option<NotAttached> {
     let seed = crate::local_store::seed_stall(surface);
-    if matches!(seed, Some(NotAttached::NotOpened(_) | NotAttached::Unreadable)) {
+    if matches!(seed, Some(NotAttached::NotOpened(_) | NotAttached::Unreadable | NotAttached::NotEditable)) {
         return seed;
     }
     if !crate::sync::enabled_for_book(book_id) {
@@ -99,7 +103,8 @@ pub(in crate::pages::book) fn veto_if_stalled(
             let (status, text) = match why {
                 NotAttached::Unsupported(text) => ("unsupported", text),
                 NotAttached::NotOpened(text) => ("not-opened", text),
-                NotAttached::Unreadable => ("unreadable", crate::unreadable::EXPLAINED.to_string()),
+                NotAttached::NotEditable => ("not-editable", "a change to this text does not read here".to_string()),
+                NotAttached::Unreadable => ("unreadable", "there is no text of it here to go with".to_string()),
             };
             // The error names the node type, which is the only actionable part of
             // this for whoever reads the console.

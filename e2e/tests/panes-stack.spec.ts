@@ -1,6 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
 import { createNote, serverNotes, unsentLabels } from "./helpers";
-import { chrome } from "./binder-helpers";
 import {
   clickRow,
   closePane,
@@ -126,14 +125,6 @@ test("a 3×3 grid by Alt-click and Shift-click: typed in at the bottom right, a 
   await expect
     .poll(() => serverText(page, bookId, "chapters", scenes[2]), { timeout: 30_000 })
     .toContain("Ford text. Ninth pane words.");
-
-  // Typing faded the chrome. Reaching for the strip of a pane low in its column brings it
-  // back, as reaching for the top of the window does.
-  await expect(pane(page, 7).locator(".pane-strip")).toHaveCSS("opacity", "0");
-  const reach = await box(page, 7);
-  await page.mouse.move(reach.x + reach.width / 2, reach.y + reach.height / 2);
-  await page.mouse.move(reach.x + reach.width / 2, reach.y + 12, { steps: 4 });
-  await expect(pane(page, 7).locator(".pane-strip")).toHaveCSS("opacity", "1");
 
   // The middle of a column, closed straight after typing (inside its 3s): the text is kept,
   // and its height goes to the pane above, which takes the focus.
@@ -271,8 +262,7 @@ test("a short pane folds: its card one line, its toolbar only while focused, its
   await expect(fold).toContainText("Ines");
   // Not focused: no toolbar, not even its room (a pane beside keeps that). Focused: its toolbar.
   const toolbar = cliff.locator(".toolbar").first();
-  expect(await toolbar.evaluate((el) => getComputedStyle(el).display)).toBe("none");
-  await chrome(page);
+  await expect(cliff.locator(".editor-layout > .toolbar-slot")).toHaveCSS("display", "none");
   await crumbOf(page, 0).click();
   await focused(page, 0);
   await expect(toolbar).toBeVisible();

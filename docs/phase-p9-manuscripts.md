@@ -172,7 +172,8 @@ the typography of the manuscript the text is in; a note uses the primary's (as n
   manuscript's name when there are several.
 - A live link reads its manuscript (§2.2); a new pin freezes that manuscript
   (`ReaderBook.title` per §2.3). Existing frozen copies are untouched.
-- `max_chapter_index` keeps its meaning, within the link's manuscript.
+- `max_chapter_index` keeps its meaning, within the link's manuscript. (Since then a link can stop at a chosen chapter
+  or scene instead: `crates/plotweb-server/src/beta_limits.rs`.)
 - Reader feedback stays keyed by section id, so a scene moved to another manuscript keeps
   its threads in the author's rail; the link's reader simply no longer reaches it (Q4). A
   reader posting on a section outside the link's manuscript is refused (today's limit

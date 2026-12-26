@@ -95,12 +95,6 @@ test("centering a paragraph holds in the editor, across a reload, and in the rea
   expect(await isActive(page, "left")).toBe(true);
   expect(await isActive(page, "center")).toBe(false);
 
-  // The toolbar faded and is pointer-events:none while `is-writing` (chrome
-  // fade-away), which now persists until asked back — bring it back before
-  // clicking it, same as an author reaching for the mouse would. Escape
-  // doesn't touch the editor's selection, so the caret stays put for the
-  // alignment command below.
-  await returnChrome(page);
   await alignButton(page, "center").click();
 
   // The editor repaints the paragraph...
@@ -152,10 +146,6 @@ test("Left restores the default, and centring drops the first-line indent", asyn
   await typeInEditor(page, "Back and forth across the axis.");
   const para = editorParagraph(page);
   await expect(para).toContainText("across the axis");
-
-  // The toolbar is still collapsed from typing above (chrome fade-away, no
-  // idle return) — ask for it back before the first click reaches it.
-  await returnChrome(page);
 
   // Right, then justify, then back to left: each is exclusive, and left has to
   // be reachable again rather than being a one-way door.

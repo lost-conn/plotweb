@@ -25,6 +25,7 @@ tower-sessions = "0.14"
 tower-sessions-sqlx-store = { version = "0.15", features = ["sqlite"] }
 reqwest = { version = "0.12", features = ["json"] }
 plotweb-common = { path = "crates/plotweb-common" }
+plotweb-text = { path = "crates/plotweb-text" }
 plotweb-git = { path = "crates/plotweb-git" }
 plotweb-import = { path = "crates/plotweb-import" }
 plotweb-export = { path = "crates/plotweb-export" }
@@ -53,7 +54,7 @@ rhypedb-schema = { git = "https://github.com/joeleaver/rhypedb", rev = "680de58d
 # `serde` (DocNode wire shape) and `markdown` (pulldown-cmark I/O) features is all
 # import/export need; no rinch-dom/winit/web_sys is pulled in. rev must match the
 # Dockerfile RINCH_COMMIT pin.
-rinch-editor-core = { git = "https://github.com/lost-conn/rinch", rev = "3e1caf0", default-features = false, features = ["serde", "markdown"] }
+rinch-editor-core = { git = "https://github.com/lost-conn/rinch", rev = "b363a63", default-features = false, features = ["serde", "markdown"] }
 # rinch-editor-collab takes yrs from this fork at this rev (rinch root Cargo.toml,
 # `[workspace.dependencies]`): name the very same one, or two copies are built into
 # one binary. Moves with the rinch pin.

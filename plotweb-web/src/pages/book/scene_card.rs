@@ -1,9 +1,11 @@
 //! The scene card in the manuscript editor (phase P, P8b; `docs/phase-p8-scene-card.md`
-//! §1.1, §1.3): between the editor's topbar and its formatting toolbar, under the
-//! binder's banners. A row of chips (POV, Where, When, one With per cast member, the
-//! status pill, Words, **+ With**) and the synopsis below it. On a phone (≤768px, CSS
-//! only) it folds to one line under the title, and a tap opens it whole as a bottom
-//! sheet.
+//! §1.1, §1.3), in its header at the right of the title: a row of chips (POV, Where, When,
+//! one With per cast member, the status pill, Words, **+ With**) and under them the
+//! synopsis, on one line until it is pressed. In a pane without the room it is under the
+//! title, and what gives way is `scene_card_model::header_place`'s. On a phone (≤768px, CSS
+//! only) and in a short stacked pane it folds to one line, and a tap opens it whole as a
+//! sheet. The sheet and the pickers are drawn outside the header, which can be collapsed
+//! ([`in_use`]).
 //!
 //! A chip's **value** opens what it names (the POV note: Back returns to the scene at
 //! the same scroll place, [`go_back`]); its **▾** opens a picker (any note without a
@@ -59,6 +61,12 @@ pub struct CardState {
     sheet: Signal<bool>,
     /// Where Back goes after a chip opened a note: the scene, and its scroll place.
     back: Signal<Option<(String, f64)>>,
+}
+
+/// Whether a picker or the sheet of the card in `state`'s pane is open: drawn outside the
+/// header they were opened from, which must not go meanwhile (`bars`).
+pub(super) fn in_use(state: BookState, store: AppStore) -> bool {
+    picker_now(state, store).is_some() || (state.card.sheet.get() && card_now(state, store).is_some())
 }
 
 impl CardState {
@@ -276,10 +284,15 @@ fn typed(state: BookState, store: AppStore, text: String) {
 /// Shift+Enter is a new line, Escape closes it and puts back what the synopsis said
 /// when it was opened).
 fn synopsis_field(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    // As tall as what it opens with: typing in it moves nothing.
+    let text = untracked(|| state.card.synopsis.get()).map(|(_, t)| t).unwrap_or_default();
+    let shown = [".sc-sheet .sc-chips", ".scene-card .sc-chips"];
+    let width = shown.iter().find_map(|at| in_pane(state, at)?.bounding_rect().filter(|r| r.width > 0.0));
+    let rows = model::field_rows(&text, width.map_or(0.0, |r| r.width));
     let field = rsx! {
         textarea {
             class: "sc-syn-input",
-            rows: "2",
+            rows: rows.to_string(),
             maxlength: "2000",
             placeholder: "A line or two: what happens here",
             value: {move || state.card.synopsis.get().map(|(_, t)| t).unwrap_or_default()},
@@ -394,8 +407,13 @@ fn scroll_once_loaded(state: BookState, pane: super::state::PaneState, scene: St
 /// "Back to …", P8c): its value on the desktop card, or the phone's fold line, which
 /// holds it. Both are tried, the fold line first: the one the screen hides takes no
 /// focus in a browser.
-pub(super) fn focus_when(state: BookState) {
+pub(super) fn focus_when(state: BookState, store: AppStore) {
     super::scene_nav::focus_once_drawn(state, move || {
+        // Away with its header: to the text.
+        if super::bars::collapsed(state, store, crate::chrome_settings::Bar::Header) {
+            super::stage::keyboard_to(state, state.here().id, true);
+            return true;
+        }
         let mut found = false;
         for selector in [".sc-fold", ".scene-card .sc-full .sc-chip[data-field=when] [tabindex=\"0\"]"] {
             if let Some(el) = in_pane(state, selector) {
@@ -480,8 +498,11 @@ fn focus_in_card(state: BookState, selectors: Vec<String>) {
             }
             let scope = if state.card.sheet.get() { ".sc-sheet" } else { ".scene-card" };
             let el = in_pane(state, scope).and_then(|scope| selectors.iter().find_map(|sel| scope.query_selector(sel)));
-            if let Some(el) = el {
-                el.focus();
+            // The picker can be opened from elsewhere (`follow`) over a card that is folded, or
+            // away with its header.
+            match el.filter(|el| el.is_rendered()).or_else(|| in_pane(state, ".sc-fold").filter(|el| el.is_rendered())) {
+                Some(el) => el.focus(),
+                None => super::stage::keyboard_to(state, state.here().id, true),
             }
         })
     });
@@ -849,7 +870,7 @@ const OPENS_TIMELINE: &str = "\u{0}timeline";
 
 /// One chip, flattened so the loop body is a single element.
 #[derive(Clone, Debug, PartialEq)]
-struct ChipRow {
+pub(super) struct ChipRow {
     key: String,
     /// `data-field`: pov, setting, when, cast, status, words.
     name: &'static str,
@@ -980,6 +1001,33 @@ fn chip_rows(state: BookState, store: AppStore, card: &CardView) -> Vec<ChipRow>
     rows
 }
 
+/// The card's chips, worked out once for all that shows them.
+pub(super) fn chips(state: BookState, store: AppStore) -> Memo<Vec<ChipRow>> {
+    Memo::new(move || card_now(state, store).map(|c| chip_rows(state, store, &c)).unwrap_or_default())
+}
+
+/// Where the card stands in the header of `state`'s pane; `None`: it has none.
+pub(super) fn header_place(state: BookState, store: AppStore, chips: Memo<Vec<ChipRow>>) -> Memo<Option<model::HeaderPlace>> {
+    let pane = state.here();
+    Memo::new(move || {
+        let card = card_now(state, store)?;
+        let width = super::stage::drawn_width(state, pane.id).unwrap_or(0.0);
+        let widths: Vec<f32>;
+        let shape = if super::stage::is_short(state, pane.id) {
+            model::CardShape::Folded
+        } else if !card.also.is_empty() {
+            model::CardShape::Conflict
+        } else {
+            widths = chips.get().iter().map(|r| {
+                let edit = !r.add && r.field.is_some();
+                model::chip_px(r.label, if r.add { "+ " } else { &r.value }, edit)
+            }).collect();
+            model::CardShape::Whole(&widths)
+        };
+        Some(model::header_place(width, &pane.title.get(), shape))
+    })
+}
+
 /// What a chip's value does when pressed: open the note it names, else edit (a time,
 /// a status, a trashed or missing note: as its ▾ does).
 fn press_value(state: BookState, store: AppStore, opens: Option<String>, field: Option<Field>) {
@@ -1095,11 +1143,10 @@ fn also_texts(card: Option<CardView>) -> Vec<String> {
     card.map(|c| c.also).unwrap_or_default()
 }
 
-/// The whole card: chips and synopsis. Drawn in the editor and again in the phone's
-/// sheet (`in_sheet`).
-fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, in_sheet: bool) -> NodeHandle {
+/// The whole card: chips and synopsis. Drawn in the header, its synopsis cut to a line, and
+/// again in the sheet (`in_sheet`).
+fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, chips: Memo<Vec<ChipRow>>, in_sheet: bool) -> NodeHandle {
     let card = move || card_now(state, store);
-    let chips = move || card().map(|c| chip_rows(state, store, &c)).unwrap_or_default();
     let open = move || open_id(state).unwrap_or_default();
     // The field is drawn only where the card is seen: in the sheet while it is open,
     // else in the editor (one textarea, never two).
@@ -1109,11 +1156,14 @@ fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, in_
             && state.card.synopsis.get().is_some_and(|(s, _)| s == id)
             && card().is_some_and(|c| c.editable)
     };
-    let edit_synopsis = move || {
-        if let Some(c) = card().filter(|c| c.editable) {
-            start_synopsis(state, &c.id, c.synopsis.as_deref().unwrap_or(""));
-        }
+    // The node whose synopsis is shown whole though it cannot be edited: pressed to read it.
+    let reading: Signal<Option<String>> = Signal::new(None);
+    let press_synopsis = move || match card() {
+        Some(c) if c.editable => start_synopsis(state, &c.id, c.synopsis.as_deref().unwrap_or("")),
+        Some(c) if c.synopsis.is_some() => reading.update(|r| *r = r.take().is_none().then_some(c.id)),
+        _ => {}
     };
+    let pressed_does = move || card().is_some_and(|c| c.editable || c.synopsis.is_some());
     // "Keep the one above": the text being typed there, if the field is open.
     let keep_mine = move || {
         if let Some(c) = card().filter(|c| c.editable) {
@@ -1126,7 +1176,7 @@ fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, in_
     rsx! {
         div { class: if in_sheet { "sc-full in-sheet" } else { "sc-full" },
             div { class: "sc-chips",
-                for row in chips() {
+                for row in chips.get() {
                     span { key: {row.key.clone()}, class: "sc-chip-slot",
                         {render_chip(__scope, state, store, row.clone())}
                     }
@@ -1137,22 +1187,25 @@ fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, in_
             } else {
                 div {
                     class: {move || match card() {
+                        // Both texts of a conflict are there to be read.
+                        Some(c) if !c.also.is_empty() || reading.get().is_some_and(|r| r == c.id) => "sc-syn whole",
                         Some(c) if c.synopsis.is_some() => if c.editable { "sc-syn" } else { "sc-syn read" },
                         Some(c) if c.editable => "sc-syn empty",
                         _ => "sc-syn empty read",
                     }},
                     data-syn: if in_sheet { "sheet" } else { "card" },
-                    tabindex: {move || if card().is_some_and(|c| c.editable) { "0" } else { "-1" }},
+                    tabindex: {move || if pressed_does() { "0" } else { "-1" }},
                     role: "button",
                     aria-label: {move || match card() {
                         Some(c) if c.editable && c.synopsis.is_some() => "Edit the synopsis".to_string(),
                         Some(c) if c.editable => "Add a synopsis".to_string(),
+                        Some(c) if c.synopsis.is_some() => "Read the synopsis".to_string(),
                         _ => "Synopsis".to_string(),
                     }},
-                    onclick: move || edit_synopsis(),
+                    onclick: move || press_synopsis(),
                     onkeydown: move |e: &rinch::prelude::KeyEventData| {
                         if presses(e) {
-                            edit_synopsis();
+                            press_synopsis();
                             return true;
                         }
                         false
@@ -1213,8 +1266,8 @@ fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, in_
     }
 }
 
-/// The card above the chapter's prose (desktop), its folded line (phone) and its sheet.
-pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+/// The card in the header, whole and as its folded line; the styles show one.
+pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore, chips: Memo<Vec<ChipRow>>) -> NodeHandle {
     let card = move || card_now(state, store);
     let folded = move || {
         card()
@@ -1232,6 +1285,48 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
         state.card.sheet.set(true);
         focus_in_card(state, vec![".sc-picker-x".to_string()]);
     };
+    rsx! {
+        div {
+            class: "scene-card",
+            style: {move || if card().is_some() { "" } else { "display:none;" }},
+            {render_full(__scope, state, store, chips, false)}
+            div {
+                class: "sc-fold",
+                tabindex: "0",
+                role: "button",
+                aria-label: "Open the scene card",
+                onclick: move || open_sheet(),
+                onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                    if presses(e) {
+                        open_sheet();
+                        return true;
+                    }
+                    false
+                },
+                if folded().is_empty() && pill().is_none() {
+                    span { class: "sc-fold-empty", "+ Scene card" }
+                }
+                for part in folded() {
+                    span { key: format!("{}:{}", part.0, part.1), class: "sc-fold-part",
+                        em { {part.0.to_string()} }
+                        {part.1.clone()}
+                    }
+                }
+                if pill().is_some() {
+                    span {
+                        class: {move || format!("sc-pill {}", pill().map(|s| s.tone.class()).unwrap_or(""))},
+                        {move || pill().map(|s| s.label).unwrap_or_default()}
+                    }
+                }
+                span { class: "sc-fold-more", "\u{25be}" }
+            }
+        }
+    }
+}
+
+/// The folded card's sheet: the phone's, and a short pane's.
+pub(super) fn render_sheet(__scope: &mut RenderScope, state: BookState, store: AppStore, chips: Memo<Vec<ChipRow>>) -> NodeHandle {
+    let card = move || card_now(state, store);
     let close_sheet = move || {
         flush_synopsis(state, store);
         state.card.sheet.set(false);
@@ -1265,41 +1360,6 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
     });
     rsx! {
         Fragment {
-        div {
-            class: "scene-card",
-            style: {move || if card().is_some() { "" } else { "display:none;" }},
-            {render_full(__scope, state, store, false)}
-            div {
-                class: "sc-fold",
-                tabindex: "0",
-                role: "button",
-                aria-label: "Open the scene card",
-                onclick: move || open_sheet(),
-                onkeydown: move |e: &rinch::prelude::KeyEventData| {
-                    if presses(e) {
-                        open_sheet();
-                        return true;
-                    }
-                    false
-                },
-                if folded().is_empty() && pill().is_none() {
-                    span { class: "sc-fold-empty", "+ Scene card" }
-                }
-                for part in folded() {
-                    span { key: format!("{}:{}", part.0, part.1), class: "sc-fold-part",
-                        em { {part.0.to_string()} }
-                        {part.1.clone()}
-                    }
-                }
-                if pill().is_some() {
-                    span {
-                        class: {move || format!("sc-pill {}", pill().map(|s| s.tone.class()).unwrap_or(""))},
-                        {move || pill().map(|s| s.label).unwrap_or_default()}
-                    }
-                }
-                span { class: "sc-fold-more", "\u{25be}" }
-            }
-        }
         div {
             // `is-open`: what a short stacked pane draws it over the page by (P10d).
             class: {move || if state.card.sheet.get() && card().is_some() { "sc-sheet-backdrop is-open" } else { "sc-sheet-backdrop" }},
@@ -1340,7 +1400,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                     "\u{2715}"
                 }
             }
-            {render_full(__scope, state, store, true)}
+            {render_full(__scope, state, store, chips, true)}
         }
         }
     }

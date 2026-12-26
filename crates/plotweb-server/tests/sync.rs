@@ -833,6 +833,51 @@ async fn a_rebuild_keeps_the_lineage_bumps_the_epoch_and_quarantines_what_it_rep
     );
 }
 
+/// The kept copy is the point: with nowhere to keep it, the rebuild does not happen.
+#[tokio::test]
+async fn a_rebuild_that_cannot_keep_the_old_copy_replaces_nothing() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let (book_id, chapter_id) = book_with_chapter(&mut app).await;
+    let device = BodyDevice::new();
+    device.put("text", "the only copy");
+    device.sync(&mut app, &chapter_uri(&book_id, &chapter_id)).await;
+    let doc_id = format!("chapter:{chapter_id}");
+    let before = plotweb_server::sync::canonical_snapshot(app.crdt_dir(), &doc_id).unwrap().unwrap();
+    let manifest = plotweb_server::sync::store_get(app.crdt_dir(), &format!("{doc_id}/manifest")).unwrap();
+
+    // Only that one write fails: a directory stands where its file would go.
+    let key = format!("_quarantine/{doc_id}/e1/snapshot").replace(':', "%3A").replace('/', "%2F");
+    std::fs::create_dir(app.crdt_dir().join(&key)).unwrap();
+    let rebuilt = plotweb_crdt::project_body(&common::paragraph_doc("rebuilt"), plotweb_crdt::BodyKind::Chapter).unwrap();
+    let rebuild = || plotweb_server::sync::replace_canonical_from_git(app.crdt_dir(), &doc_id, "chapter", &rebuilt);
+    assert!(rebuild().is_err());
+    assert_eq!(plotweb_server::sync::canonical_snapshot(app.crdt_dir(), &doc_id).unwrap().unwrap(), before);
+    assert_eq!(plotweb_server::sync::store_get(app.crdt_dir(), &format!("{doc_id}/manifest")).unwrap(), manifest);
+
+    std::fs::remove_dir(app.crdt_dir().join(&key)).unwrap();
+    rebuild().unwrap();
+}
+
+/// One that cannot be read is kept too, every file of it.
+#[tokio::test]
+async fn a_rebuild_over_a_damaged_copy_keeps_its_files() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let (book_id, chapter_id) = book_with_chapter(&mut app).await;
+    let device = BodyDevice::new();
+    device.put("text", "the only copy");
+    device.sync(&mut app, &chapter_uri(&book_id, &chapter_id)).await;
+    let doc_id = format!("chapter:{chapter_id}");
+    plotweb_server::sync::store_put(app.crdt_dir(), &format!("{doc_id}/manifest"), b"{ cut").unwrap();
+
+    let rebuilt = plotweb_crdt::project_body(&common::paragraph_doc("rebuilt"), plotweb_crdt::BodyKind::Chapter).unwrap();
+    plotweb_server::sync::replace_canonical_from_git(app.crdt_dir(), &doc_id, "chapter", &rebuilt).unwrap();
+    let kept = plotweb_server::sync::store_list(app.crdt_dir(), &format!("_quarantine/{doc_id}/")).unwrap();
+    assert!(kept.iter().any(|k| k.ends_with("/manifest")), "{kept:?}");
+    assert!(kept.iter().any(|k| k.ends_with("/snapshot")), "{kept:?}");
+}
+
 /// A client cannot tell a fork from an unrelated document without being told which
 /// document the canonical copy *is*.
 #[tokio::test]

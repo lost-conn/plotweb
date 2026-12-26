@@ -276,9 +276,7 @@ pub(super) const NOTES_CSS: &str = r#"
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 16px;
-    border-bottom: 1px solid var(--rinch-color-border);
-    flex-shrink: 0;
+    padding: 8px 12px 8px 16px;
 }
 .note-editor-topbar-left {
     display: flex;
@@ -286,15 +284,7 @@ pub(super) const NOTES_CSS: &str = r#"
     gap: 8px;
 }
 /* "Notes here" — the `@` edges pointing at the open chapter, read from the
-   manuscript side. Shrinks to zero height (like the topbar/toolbar in
-   EDITOR_CSS) and fades with the rest of the chrome while typing, so it is
-   reference material between sessions rather than something beside the prose.
-   `overflow: hidden` + a fixed `max-height` (comfortably above a few wrapped
-   rows of chips — the row's *width* never changes during the collapse, so
-   whatever wrap arrangement the chips already settled into at rest is stable
-   through the whole animation, only clipped) give `max-height` something
-   numeric to animate to/from 0; see EDITOR_CSS's "Chrome collapse while
-   typing" note for why `none` doesn't work for this. */
+   manuscript side. */
 .chapter-backlinks {
     display: flex;
     align-items: center;
@@ -302,22 +292,6 @@ pub(super) const NOTES_CSS: &str = r#"
     gap: 6px;
     padding: 4px 20px 8px;
     flex-shrink: 0;
-    overflow: hidden;
-    max-height: 120px;
-    transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        max-height var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        padding var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
-}
-.editor-layout.is-writing .chapter-backlinks {
-    opacity: 0;
-    pointer-events: none;
-}
-@media (min-width: 769px) {
-    .editor-layout.is-writing .chapter-backlinks {
-        max-height: 0;
-        padding-top: 0;
-        padding-bottom: 0;
-    }
 }
 .chapter-backlinks-label {
     font-size: 11px;
@@ -1349,6 +1323,300 @@ pub(super) const NOTES_CSS: &str = r#"
 }
 "#;
 
+/// The Connections view (`panes/connections.rs`, `design/08-graph-mockup.html`). Its forms are
+/// classes the pane gets from its own drawn width (`connections_layout::form`), never a
+/// media query; everything the lines end at has its place worked out in Rust.
+pub(super) const CONNECTIONS_CSS: &str = r#"
+.cn { font-family: var(--pw-font-ui); display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; flex: 1; }
+.cn-header { flex: none; }
+.cn .tl-seg { flex: none; }
+.cn .tl-seg button { flex: none; max-width: none; }
+.cn .tl-btn[disabled] { opacity: .45; cursor: default; }
+.cn-go { position: relative; z-index: 20; width: 180px; }
+.cn-go input {
+    width: 100%;
+    box-sizing: border-box;
+    font: inherit;
+    font-size: 14px;
+    padding: 5px 10px;
+    color: var(--rinch-color-text);
+    background: var(--rinch-color-surface);
+    border: 1px solid var(--rinch-color-border);
+    border-radius: 6px;
+}
+.cn-go input::placeholder { color: var(--rinch-color-dimmed); opacity: 1; }
+.cn-go input:focus { outline: 2px solid var(--rinch-color-teal-6); outline-offset: -1px; }
+.cn-res {
+    position: absolute;
+    top: 38px;
+    left: 0;
+    width: 250px;
+    box-sizing: border-box;
+    padding: 5px;
+    background: var(--rinch-color-surface);
+    border: 1px solid var(--rinch-color-border);
+    border-radius: 8px;
+    box-shadow: var(--pw-shadow-2);
+}
+.cn-res button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    border: 0;
+    background: none;
+    color: var(--rinch-color-text);
+    padding: 6px 9px;
+    border-radius: 4px;
+    font: inherit;
+    font-size: 14px;
+    text-align: left;
+    cursor: pointer;
+}
+.cn-res button:hover { background: var(--pw-hairline); }
+.cn-pop-q { margin-top: 10px; font-size: 13px; line-height: 1.4; color: var(--rinch-color-dimmed); }
+.cn-body { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.cn-scroll { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 0 18px 18px; box-sizing: border-box; }
+.cn-one { position: relative; margin: 0 auto; }
+.cn-col { position: absolute; top: 0; }
+
+/* The marks: the shape says what a note is, the colour is its own. */
+.cn-g { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; }
+.cn-g::before { content: ""; display: block; box-sizing: border-box; width: 10px; height: 10px; border-radius: 50%; background: currentColor; }
+.cn-g.is-both::before { width: 14px; border-radius: 5px; }
+.cn-g.is-ev::before { width: 14px; height: 6px; border-radius: 2px; }
+.cn-g.is-lo::before { background: none; border-radius: 2px; border: 2px solid currentColor; }
+.cn-g.is-no::before { width: 12px; height: 12px; background: none; border: 1.5px dashed currentColor; }
+.cn-c-none { color: var(--rinch-color-dimmed); }
+.cn-g.is-ev { color: var(--rinch-color-orange-6); }
+.cn-c-teal { color: var(--rinch-color-teal-6); }
+.cn-c-blue { color: var(--rinch-color-blue-6); }
+.cn-c-violet { color: var(--rinch-color-violet-6); }
+.cn-c-pink { color: var(--rinch-color-pink-6); }
+.cn-c-red { color: var(--rinch-color-red-6); }
+.cn-c-orange { color: var(--rinch-color-orange-6); }
+.cn-c-yellow { color: var(--rinch-color-yellow-6); }
+.cn-c-green { color: var(--rinch-color-green-6); }
+.cn-c-gray { color: var(--rinch-color-gray-6); }
+
+/* A name: its mark, how it is joined, and what else it is joined to. */
+.book-workspace .cn h2, .book-workspace .cn h3 { font-family: var(--pw-font-ui); }
+.cn-h, .cn-loose-h { font-size: 13px; font-weight: 600; line-height: 20px; color: var(--rinch-color-text); white-space: nowrap; }
+.cn-h { box-sizing: border-box; padding: 12px 6px 0; }
+.cn-num { font-weight: 400; color: var(--rinch-color-dimmed); margin-left: 5px; }
+.cn-row { display: flex; align-items: center; min-width: 0; height: 30px; }
+.cn-col .cn-row, .cn-col .cn-h { position: absolute; left: 0; right: 0; }
+.cn-n {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 1 auto;
+    min-width: 0;
+    height: 28px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 5px;
+    background: none;
+    color: var(--rinch-color-text);
+    font: inherit;
+    font-size: 14.5px;
+    text-align: left;
+    cursor: pointer;
+}
+.cn-t { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cn-m { flex: none; overflow: hidden; text-overflow: ellipsis; font-size: 13px; font-weight: 400; white-space: nowrap; color: var(--rinch-color-dimmed); }
+/* "after The survey is sold" gives way before the name does. */
+.cn-m.is-long { flex: 0 8 auto; min-width: 48px; max-width: none; }
+.cn-n:hover, .cn-more:hover, .cn-s:hover { background: var(--pw-hairline); }
+.cn-row.is-on .cn-n { background: var(--pw-wash); color: var(--rinch-color-teal-text, var(--rinch-color-teal-6)); font-weight: 600; }
+.cn-row.is-away { opacity: .4; }
+.cn-more {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 26px;
+    border: 0;
+    border-radius: 5px;
+    background: none;
+    color: var(--rinch-color-dimmed);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+}
+.cn-row.is-under { box-sizing: border-box; margin-left: 13px; padding-left: 12px; border-left: 1.5px solid var(--rinch-color-border); }
+.cn-row.is-under .cn-n { height: 25px; font-size: 13.5px; color: var(--rinch-color-dimmed); }
+.cn-row.is-under .cn-n:hover { color: var(--rinch-color-text); }
+.cn-link {
+    border: 0;
+    border-radius: 5px;
+    background: none;
+    color: var(--rinch-color-dimmed);
+    font: inherit;
+    font-size: 14px;
+    min-width: 0;
+    padding: 3px 6px;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.cn-link:hover { color: var(--rinch-color-text); text-decoration: underline; }
+.cn-col.is-left .cn-h { text-align: right; }
+.cn-col.is-left .cn-row, .cn-col.is-left .cn-n { flex-direction: row-reverse; }
+.cn-col.is-left .cn-n { text-align: right; }
+.cn-col.is-left .cn-row.is-under { margin-left: 0; padding-left: 0; border-left: 0; margin-right: 13px; padding-right: 12px; border-right: 1.5px solid var(--rinch-color-border); }
+.cn-n:focus-visible, .cn-more:focus-visible, .cn-s:focus-visible, .cn-link:focus-visible, .cn-res button:focus-visible {
+    outline: 2px solid var(--rinch-color-teal-6);
+    outline-offset: -2px;
+}
+
+/* The lines: thicker with every scene and event together, thin for $, dotted for @. */
+.cn-edges { position: absolute; left: 0; top: 0; pointer-events: none; }
+.cn-edges path, .cn-bar path { fill: none; stroke: var(--pw-join); stroke-linecap: round; }
+.cn path.cn-t3 { stroke-width: 5px; }
+.cn path.cn-t2 { stroke-width: 3.2px; }
+.cn path.cn-t1 { stroke-width: 1.9px; }
+.cn path.cn-rf { stroke-width: 1.1px; }
+.cn path.cn-mn { stroke-width: 1.5px; stroke-dasharray: 0.1px 5px; }
+.cn-edges path.is-hot { stroke: var(--rinch-color-teal-6); }
+.cn-edges path.is-away { opacity: .3; }
+.cn-bar { flex: none; width: 26px; height: 8px; }
+
+/* The middle note, and what is said under it. */
+.cn-me {
+    box-sizing: border-box;
+    padding: 10px 14px 11px;
+    border: 1.5px solid var(--rinch-color-border);
+    border-radius: 10px;
+    background: var(--rinch-color-surface);
+    text-align: center;
+}
+.cn-me.is-no { border-style: dashed; }
+.cn-me-t { font-family: var(--pw-font-display); font-size: 23px; line-height: 1.15; margin-top: 3px; overflow-wrap: anywhere; }
+.cn-me-k { font-size: 13px; color: var(--rinch-color-dimmed); }
+.cn-dt { padding: 14px 2px 0; font-size: 14px; }
+.cn-dt-h { margin: 0 0 8px; font-size: 14.5px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.cn-dt-s { margin: 12px 0 2px; font-size: 13px; font-weight: 600; color: var(--rinch-color-dimmed); }
+.cn-dt-p { margin: 8px 0 0; font-size: 14px; line-height: 1.4; color: var(--rinch-color-dimmed); overflow-wrap: anywhere; }
+.cn-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.cn-acts .tl-btn { flex: none; white-space: nowrap; }
+.cn-s {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--rinch-color-text);
+    padding: 3px 4px;
+    font: inherit;
+    font-size: 14px;
+    line-height: 1.35;
+    text-align: left;
+    cursor: pointer;
+}
+.cn-s.is-aside { color: var(--rinch-color-dimmed); }
+.cn-tick { flex: none; width: 4px; height: 14px; border-radius: 2px; }
+.cn-tick.tone-0 { background: var(--rinch-color-teal-6); }
+.cn-tick.tone-1 { background: var(--rinch-color-violet-6); }
+.cn-tick.tone-2 { background: var(--rinch-color-blue-6); }
+.cn-tick.tone-3 { background: var(--rinch-color-pink-6); }
+.cn-tick.is-cut { background: var(--rinch-color-dimmed); }
+.cn-tick.is-event { width: 10px; height: 5px; margin: 0 -3px; background: var(--rinch-color-orange-6); }
+.cn-key { display: flex; flex-wrap: wrap; flex: none; gap: 4px 18px; padding: 8px 18px; border-top: 1px solid var(--pw-hairline); font-size: 13px; color: var(--rinch-color-dimmed); }
+.cn-key > span { display: inline-flex; align-items: center; gap: 7px; }
+
+/* Loose ends. */
+.cn-loose { display: flex; flex-wrap: wrap; gap: 0 34px; align-items: flex-start; }
+.cn-loose-col { flex: 1 1 28%; min-width: 0; }
+.cn.is-side .cn-loose-col { flex: 0 0 45%; }
+.cn-loose-h { margin: 12px 0 0; }
+.cn-why { margin: 2px 0 8px; font-size: 13.5px; line-height: 1.45; color: var(--rinch-color-dimmed); }
+.cn-none { margin: 0; padding: 8px 0; font-size: 14px; color: var(--rinch-color-dimmed); }
+.cn-res .cn-none { padding: 6px 9px; }
+
+/* The map. */
+.cn-map { position: relative; margin: 0 auto; }
+.cn-dot {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    cursor: pointer;
+}
+.cn-lb {
+    position: absolute;
+    box-sizing: border-box;
+    padding: 0 2px;
+    font-size: 12.5px;
+    line-height: 16px;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    border-radius: 3px;
+    background: var(--rinch-color-body);
+    color: var(--rinch-color-text);
+}
+.cn-dot.is-middle { box-shadow: 0 0 0 2px var(--rinch-color-teal-6); border-radius: 50%; }
+.cn-dot.is-on { z-index: 4; }
+.cn-dot.is-on .cn-lb { color: var(--rinch-color-teal-text, var(--rinch-color-teal-6)); }
+.cn-dot.is-away { opacity: .16; }
+.cn-dot:focus-visible { outline: 2px solid var(--rinch-color-teal-6); outline-offset: 1px; }
+.cn-edges.is-map path.cn-t3 { stroke-width: 3.1px; }
+.cn-edges.is-map path.cn-t2 { stroke-width: 2px; }
+.cn-edges.is-map path.cn-t1 { stroke-width: 1.2px; }
+.cn-edges.is-map path.cn-rf { stroke-width: .7px; }
+.cn-edges.is-map path.cn-mn { stroke-width: 1px; }
+.cn-edges.is-map path { opacity: .55; }
+.cn-edges.is-map.is-lit path { opacity: .12; }
+.cn-edges.is-map path.is-hot, .cn-edges.is-map.is-lit path.is-hot { opacity: 1; }
+.cn-panel { flex: none; width: 250px; box-sizing: border-box; padding: 0 16px 16px; overflow-y: auto; border-left: 1px solid var(--pw-hairline); }
+.cn.is-side .cn-body { flex-direction: column; }
+.cn.is-side .cn-panel { width: 100%; height: 170px; border-left: 0; border-top: 1px solid var(--pw-hairline); }
+
+/* The one-sided form, and the list a narrow pane and a phone read. */
+.cn.is-side .cn-go { width: 138px; }
+.cn.is-list .tl-title { flex: 1 0 100%; font-size: 24px; }
+.cn.is-list .tl-gap { display: none; }
+.cn.is-list .cn-header { padding: 12px 14px 8px; }
+.cn.is-list .cn-go { flex: 1 1 120px; width: auto; }
+.cn.is-list .cn-go input { min-height: 38px; }
+.cn.is-list .tl-btn { min-height: 38px; }
+/* Said outright: the desktop leaves the text of a taller button at its top. */
+.cn .tl-btn, .cn .tl-seg button { display: inline-flex; align-items: center; justify-content: center; }
+.cn.is-list .tl-seg { flex: 1 1 100%; order: 2; }
+.cn.is-list .tl-seg button { flex: 1; max-width: none; min-height: 38px; }
+.cn.is-list .cn-scroll { padding: 0 14px 24px; }
+.cn.is-list .cn-one { width: auto; }
+.cn.is-list .cn-col, .cn.is-list .cn-col .cn-row, .cn.is-list .cn-col .cn-h { position: static; }
+.cn.is-list .cn-col.is-left { display: none; }
+.cn.is-list .cn-me { margin-top: 4px; }
+.cn.is-list .cn-h { padding: 18px 4px 4px; }
+.cn.is-list .cn-row { height: auto; min-height: 44px; border-bottom: 1px solid var(--pw-hairline); }
+.cn.is-list .cn-n { flex: 1; height: auto; min-height: 42px; padding: 4px; font-size: 15.5px; }
+.cn.is-list .cn-t { flex: 1; white-space: normal; line-height: 1.25; }
+.cn.is-list .cn-more { width: 46px; height: 42px; }
+.cn.is-list .cn-row.is-under { min-height: 40px; border-bottom: 0; }
+.cn.is-list .cn-row.is-under .cn-n { height: auto; min-height: 38px; font-size: 15px; }
+.cn.is-list .cn-link { min-height: 40px; }
+.cn.is-list .cn-in { padding: 0 4px 14px 24px; border-bottom: 1px solid var(--pw-hairline); }
+.cn.is-list .cn-s { min-height: 40px; }
+.cn.is-list .cn-res button { min-height: 40px; }
+.cn.is-list .tl-pop { right: 14px; }
+"#;
+
 /// CSS for the book workspace layout.
 ///
 /// Stage 4b (`design/02-screens.html` `#chapters`): content up, tools down.
@@ -1493,41 +1761,6 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     padding: var(--pw-space-xl) var(--pw-space-2xl);
 }
 
-/* ── Chrome collapse while typing (editor pane) ────────────────────────
-   `.book-workspace.is-writing` is set for as long as the author is actively
-   typing in the chapter editor (see `editor_writing` in book/mod.rs). On
-   desktop the sidebar now collapses all the way to zero width instead of
-   just dimming in place — width/min-width/border-right animate together
-   with opacity so the prose column visibly slides over to the viewport
-   center as the chrome clears. Scoped to `@media (min-width: 769px)`: the
-   ≤768px sidebar is an off-canvas overlay (see the mobile block below) that
-   this collapse must not touch. `.book-sidebar > div` gets a min-width floor
-   matching the resting sidebar width so its content can't reflow or wrap
-   mid-collapse — `overflow: hidden` on the sidebar itself just clips the
-   now-too-wide children as the box shrinks around them. The editor's own
-   header/toolbar/footer/rail fade the same way; see EDITOR_CSS for those
-   rules (the footer stays visible throughout — word count and save state are
-   exactly what you still want mid-sentence). */
-@media (min-width: 769px) {
-    .book-sidebar {
-        transition: width var(--pw-dur-slow) var(--pw-ease),
-            min-width var(--pw-dur-slow) var(--pw-ease),
-            border-right-width var(--pw-dur-slow) var(--pw-ease),
-            opacity var(--pw-dur-slow) var(--pw-ease);
-    }
-    .book-sidebar > div {
-        min-width: 276px;
-        flex-shrink: 0;
-    }
-    .book-workspace.is-writing .book-sidebar {
-        width: 0;
-        min-width: 0;
-        border-right-width: 0;
-        opacity: 0;
-        pointer-events: none;
-    }
-}
-
 /* ── Typography, calendar and the like: one centred column ── */
 
 .chapters-pane {
@@ -1620,8 +1853,6 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
         border-top: 1px solid var(--rinch-color-border);
         border-left: none;
     }
-    .editor-feedback-sidebar.hidden { display: none !important; }
-    .editor-feedback-sidebar.visible { display: flex !important; }
     .editor-feedback-backdrop.open {
         display: block;
         position: fixed; top: 0; left: 0; right: 0; bottom: 0;
@@ -1705,6 +1936,7 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     flex-direction: column;
     overflow: hidden;
 }
+.editor-feedback-sidebar.hidden { display: none; }
 
 .editor-feedback-header {
     padding: 10px 14px;
@@ -1786,15 +2018,25 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 .feedback-highlight-5 { animation-delay: -1.25s; }
 .feedback-highlight-6 { animation-delay: -1.5s; }
 .feedback-highlight-7 { animation-delay: -1.75s; }
+/* The spot words were at that are gone: an edge of the character beside it. */
+.feedback-spot-after { border-right: 2px solid #099268; }
+.feedback-spot-before { border-left: 2px solid #099268; }
 /* No animation to show it (`app_shell.rs`): it stays as it is until it is taken away. */
 @media (prefers-reduced-motion: reduce) {
     .feedback-highlight { background-color: #099268; color: #c3fae8; }
+}
+
+.feedback-changed {
+    color: var(--rinch-color-dimmed);
+    font-size: var(--pw-text-xs);
+    margin-bottom: 4px;
 }
 
 .feedback-comment {
     color: var(--rinch-color-text);
     margin-bottom: 4px;
     word-break: break-word;
+    white-space: pre-wrap;
 }
 
 .feedback-replies {
@@ -1806,6 +2048,8 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 .feedback-reply {
     padding: 2px 0;
     font-size: 12px;
+    word-break: break-word;
+    white-space: pre-wrap;
 }
 
 .feedback-reply-author {
@@ -1889,6 +2133,8 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     border-radius: 0 !important;
     transition: border-color 0.15s;
 }
+
+.editor-title-input input:not(:focus) { text-overflow: ellipsis; }
 
 .editor-title-input input:focus {
     border-bottom-color: var(--rinch-color-teal-6) !important;
@@ -2416,25 +2662,28 @@ pub(super) const BINDER_CSS: &str = r#"
 .text-unreadable-title { font-weight: 600; margin-bottom: 4px; }
 .plain-actions { margin-top: 14px; }
 .editor-title-read, .note-title-read { flex: 1; min-width: 0; font-weight: 600; font-size: 16px; padding: 2px 4px; }
+.editor-title-read { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .note-facet-when-read { font-size: 13px; color: var(--rinch-color-placeholder); }
 /* An editor waiting for its text takes no typing for a moment (`local_store`, "An editor
    waiting for its text"); rinch hides a read-only editor's placeholder, which would blink.
    Not in one that stays read-only: a book without a binder, a node with no text. */
 .book-workspace:not(.is-read-only) .editor-content[data-doc*=":"] [data-pm-editor][data-pm-readonly] [data-pm-placeholder] { display: block; }
 /* Nothing to write with where nothing can be written. */
-.book-workspace.is-read-only .editor-layout .toolbar,
+.book-workspace.is-read-only .toolbar-slot,
 .book-workspace.is-read-only .note-edit-tools { display: none; }
 
 /* The scene card (P8b; mockup `.chips`, `.chip`, `.pill`, `.syn`, `.cards`, `.sc`). */
-/* In the prose column under the title (the mockup's `.doc`): the editor's measure and
-   its 48px side padding, centred as `.editor-content` is, so the card reads as the
-   scene's own heading matter, not as a second toolbar. */
+/* In the editor's header, beside the title or under it (`scene_card_model::header_place`). */
 .scene-card {
-    width: 100%; max-width: var(--pw-measure); margin: 0 auto;
-    padding: 6px 48px 4px; flex-shrink: 0; overflow: hidden; max-height: 400px;
-    transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
+    flex: 1; min-width: 0; max-height: 400px; overflow-x: hidden; overflow-y: auto;
+    /* Room for the ring of what has the keyboard. */
+    margin: 0 -4px; padding: 4px 4px 0;
 }
-.editor-layout.is-writing .scene-card { opacity: 0; pointer-events: none; }
+.scene-card :is(.sc-syn, .sc-syn-input):focus-visible { outline-offset: -2px; }
+.card-below > .scene-card { flex: none; padding-top: 2px; }
+.scene-card .sc-chip { max-width: 280px; }
+/* One line of it, until it is pressed. */
+.scene-card .sc-syn:not(.whole) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sc-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .sc-chip-slot, .sc-opt-slot { display: contents; }
 .sc-chip {
@@ -2581,7 +2830,9 @@ pub(super) const BINDER_CSS: &str = r#"
 
 @media (max-width: 768px) {
     /* The card folds to one line under the title; a tap opens it as a bottom sheet. */
-    .scene-card { max-width: none; padding: 2px 12px 4px; }
+    .editor-topbar.has-card { flex-direction: column; align-items: stretch; }
+    .has-card > .editor-topbar-left { flex: none !important; }
+    .has-card > .scene-card { flex: none; margin: 0; padding: 0; }
     .scene-card > .sc-full { display: none; }
     .sc-fold {
         display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; overflow: hidden;
@@ -2680,9 +2931,11 @@ pub(super) const STAGE_CSS: &str = r#"
 .pane-view { display: contents; }
 .pane.is-beside.off > .pane-body { opacity: .82; }
 /* Kept, not taken away: the prose does not move when its pane is focused. */
-.pane.is-beside.off .toolbar { visibility: hidden; }
+.pane.is-beside.off .toolbar-slot:not(.is-up) > .bar { visibility: hidden; }
+/* That there is feedback is still said, and one press opens it. */
+.pane.is-beside.off .feedback-button { visibility: visible; }
 /* In a column too narrow for it in one row: two, rather than tools out of reach. */
-.pane.is-narrow .toolbar { flex-wrap: wrap; overflow: visible; max-height: 96px; }
+.pane.is-narrow .toolbar { flex-wrap: wrap; overflow: visible; }
 
 /* ── The strip ── */
 .pane-strip {
@@ -2769,7 +3022,8 @@ pub(super) const STAGE_CSS: &str = r#"
 
 /* ── What the strip has already ── */
 .pane.is-beside .editor-topbar-left > :first-child,
-.pane.is-beside .note-editor-topbar,
+.pane.is-beside .note-editor-pane > .header-slot,
+.pane.is-beside .bar-alarm,
 .pane.is-beside .tl-back { display: none; }
 /* Its trash, beside the mark in the strip: the save line stays on screen for what it has to
    say about text that is not saved. */
@@ -2816,17 +3070,21 @@ pub(super) const STAGE_CSS: &str = r#"
 .pane.is-short .ps-btn { width: 22px; height: 22px; }
 .pane.is-short .ps-btn svg { width: 14px; height: 14px; }
 .pane.is-short .pane-menu { top: 26px; }
-.pane.is-short.off .toolbar { display: none; }
+.pane.is-short.off .toolbar-slot { display: none; }
 /* What is left of the editor's chrome, kept to one short line each: the prose needs the room.
    The save line goes while another pane has the focus (the strip's dot still says it). */
-.pane.is-short .editor-topbar { padding-top: 0; padding-bottom: 0; max-height: 32px; }
+.pane.is-short .editor-topbar { padding-top: 0; padding-bottom: 0; }
+.pane.is-short .editor-topbar-left { min-height: 32px; max-height: 32px; overflow: hidden; }
+.pane.is-short .bar-toggle { width: 24px; height: 24px; }
+.pane.is-short .header-slot > .bar > .bar-toggle { margin-top: 4px; }
 .pane.is-short .editor-title-input input { font-size: 14px; padding-top: 0; padding-bottom: 0; }
 .pane.is-short .editor-title-read { font-size: 14px; padding-top: 0; padding-bottom: 0; }
 .pane.is-short .toolbar { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; max-height: 34px; }
 .pane.is-short .editor-content { padding-top: 10px; padding-bottom: 10px; }
 .pane.is-short .editor-footer { padding: 0 24px 2px; }
 .pane.is-short.off .editor-footer { display: none; }
-.pane.is-short .scene-card { padding-top: 2px; padding-bottom: 2px; }
+.pane.is-short .scene-card { padding: 4px 4px 0; }
+.pane.is-short .card-below > .scene-card { padding: 0 4px 2px; }
 .pane.is-short .scene-card > .sc-full { display: none; }
 .pane.is-short .sc-fold {
     display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; overflow: hidden;
@@ -2963,19 +3221,6 @@ pub(super) const STAGE_CSS: &str = r#"
     z-index: 199;
 }
 
-/* ── While the author writes (§3.1): the chrome fades in place. Nothing changes size, so
-   no other pane's prose moves ── */
-.pane-strip { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
-.has-panes.is-writing:not(.keeps-bars) .pane-strip,
-.has-panes.is-writing:not(.keeps-bars) .pane.on .toolbar,
-.has-panes.is-writing:not(.keeps-bars) .pane.on .editor-topbar,
-.has-panes.is-writing .tools-rail { opacity: 0; pointer-events: none; }
-/* Not the binder asked for as a sheet: with the toolbar kept it can be opened while writing. */
-.has-panes.is-writing .book-sidebar:not(.is-sheet) { opacity: 0; pointer-events: none; }
-@media (min-width: 769px) {
-    .book-workspace.has-panes.is-writing .book-sidebar { width: 276px; min-width: 276px; border-right-width: 1px; }
-}
-
 /* ── The binder's other rows that a pane shows (§3.4) ── */
 .brow-wrap.beside { background: var(--pw-hairline); }
 
@@ -3046,6 +3291,4 @@ pub(super) const STAGE_CSS: &str = r#"
 }
 .pane-tab-x:hover { background: var(--pw-hairline); color: var(--rinch-color-text); }
 .pane-tab-x svg { width: 14px; height: 14px; }
-.has-panes.is-writing:not(.keeps-bars) .pane-switch.is-tabs { opacity: 0; pointer-events: none; }
-.pane-switch.is-tabs { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
 "#;

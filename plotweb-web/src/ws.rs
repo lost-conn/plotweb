@@ -26,6 +26,12 @@ pub enum WsMessage {
     FeedbackDeleted {
         feedback_id: String,
     },
+    /// The author's agent wrote in a note; `by` names it. The author's socket only.
+    NoteWrittenByAgent {
+        note_id: String,
+        title: String,
+        by: String,
+    },
 }
 
 /// Who a feedback socket is for.

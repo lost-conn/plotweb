@@ -7,7 +7,14 @@
 //! which backend is active.
 
 #[cfg(target_arch = "wasm32")]
-pub use rinch_web::{Editor, EditorHandle, ScrollAlign, create_editor};
+pub use rinch_web::{Editor, EditorHandle, ScrollAlign, create_editor_with_schema};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use rinch::prelude::{Editor, EditorHandle, ScrollAlign, create_editor};
+pub use rinch::prelude::{Editor, EditorHandle, ScrollAlign, create_editor_with_schema};
+
+/// An editor of a text of ours: its schema has the mark of a text preset (`plotweb_text`),
+/// without which a text that has it would not open. Never one of
+/// rinch's own `create_editor`.
+pub fn create_editor() -> EditorHandle {
+    create_editor_with_schema(std::rc::Rc::new(plotweb_text::schema()))
+}

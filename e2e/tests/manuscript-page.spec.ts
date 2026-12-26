@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 import { createNote, serverNotes } from "./helpers";
-import { binderBook, chrome, row } from "./binder-helpers";
+import { binderBook, row } from "./binder-helpers";
 import { longOutline, secondManuscript } from "./legacy-device";
 import { clickRow, pane, paneCount, splitPanes } from "./panes-helpers";
 
@@ -77,6 +77,7 @@ test("wide: the cards beside the settings, which stay in reach however far the c
     "What readers see",
     "Beta readers",
     "Typography",
+    "Spelling",
     "Word goals",
     /^Statuses\s*for the whole project$/,
   ]);
@@ -322,7 +323,6 @@ test("Back returns to the place among the cards", async ({ page }) => {
   await scrollTo(page, "Dawn boat 17");
   await cards(page).filter({ hasText: "Dawn boat 17" }).click();
   await expect(view(page)).toHaveCount(0);
-  await chrome(page);
   await page.locator(".editor-topbar-left > :first-child").click();
   await expect(cards(page)).toHaveCount(37);
   await expect.poll(() => topCard(page)).toContain("Dawn boat 17");

@@ -8,11 +8,13 @@ use plotweb_crdt::project::native::FacetPatch;
 
 use crate::pages::editor_utils;
 use crate::rinch_backend::Editor;
+use crate::chrome_settings::Bar;
 use crate::store::AppStore;
 
 use super::super::sigils::{self, EdgeKind, Offer, Sigil};
 use super::super::time_entry;
 use super::super::stage;
+use super::super::bars;
 use super::super::state::{BookState, PaneState};
 use super::super::BookPane;
 
@@ -980,59 +982,77 @@ where
     let note_editor_color = pane.note_color;
     let note_handle = pane.handle;
     let facet_book = book_id.clone();
+    let status = move || super::super::surface::shown_status(pane.id, note_save_status);
+    let status_text = move || match super::super::surface::shown_status(pane.id, note_save_status) {
+        "opening" => super::super::surface::OPENING.to_string(),
+        "not-stored" => super::super::surface::NOT_STORED.to_string(),
+        "saved" if saved_here_only() => {
+            "Saved on this device".to_string()
+        }
+        "saved" => "Saved".to_string(),
+        "error" => "Save failed — retry".to_string(),
+        // Kept on this device until the project loads here
+        // (`local_project::queue_note_save`).
+        "queued" => "Saved on this device".to_string(),
+        // Its text could not be given its body name (phase P,
+        // P7b): it is in a rescued copy on this device, not in
+        // the note.
+        "stranded" => "Not saved here — kept as a rescued copy".to_string(),
+        // The note half of the chapter footer's stall state —
+        // see `panes::editor` and `pages::book::stall`.
+        "unsupported" => "Unsaved — unsupported content".to_string(),
+        "not-opened" => super::super::stall::NOT_OPENED.to_string(),
+        "not-read" => super::super::surface::NOT_READ.to_string(),
+        "not-editable" => super::super::surface::NOT_EDITABLE.to_string(),
+        "unreadable" => super::super::surface::missing(pane).status.to_string(),
+        // The note is in the trash: its text goes with it, nothing else is
+        // written there.
+        "heading-refused" => {
+            "Text saved \u{2014} the title or colour couldn\u{2019}t be".to_string()
+        }
+        _ => "Unsaved".to_string(),
+    };
+    let header = rsx! {
+        div { class: "note-editor-topbar",
+            div { class: "note-editor-topbar-left",
+                ActionIcon {
+                    variant: "subtle",
+                    onclick: go_back_to_notes,
+                    {render_tabler_icon(__scope, TablerIcon::ArrowLeft, TablerIconStyle::Outline)}
+                }
+                Text { weight: "600", {move || note_editor_title.get()} }
+            }
+            div {
+                style: "display: flex; align-items: center; gap: 8px;",
+                div {
+                    // Carries the state as a class like the chapter footer's
+                    // `.save-indicator` does, so "unsupported" can be styled as
+                    // the warning it is rather than reading like ordinary
+                    // "Unsaved".
+                    class: {|| format!("note-save-indicator {}", super::super::surface::shown_status(pane.id, note_save_status))},
+                    {move || status_text()}
+                }
+            }
+        }
+    };
+    let header = bars::slot(__scope, state, store, pane, Bar::Header, || "", header);
+    let toolbar = editor_utils::editor_toolbar(__scope, note_handle.get(), book_id.clone(), schedule_note_save);
+    let toolbar_style = move || super::super::surface::toolbar_style(pane.id);
+    let toolbar = bars::slot(__scope, state, store, pane, Bar::Toolbar, toolbar_style, toolbar);
+    // Said whatever is collapsed: that the text is not saved.
+    let alarm = move || {
+        store.collapsed.get().has(Bar::Header)
+            && !matches!(status().as_ref(), "opening" | "saved" | "queued" | "unsaved" | "saving" | "")
+    };
     rsx! {
         div {
             style: {move || if matches!(active_pane.get(), BookPane::NoteEditor(_)) { "" } else { "display:none;" }},
             class: "note-editor-pane",
             data-pane: {pane.id.to_string()},
 
-            div { class: "note-editor-topbar",
-                div { class: "note-editor-topbar-left",
-                    ActionIcon {
-                        variant: "subtle",
-                        onclick: go_back_to_notes,
-                        {render_tabler_icon(__scope, TablerIcon::ArrowLeft, TablerIconStyle::Outline)}
-                    }
-                    Text { weight: "600", {move || note_editor_title.get()} }
-                }
-                div {
-                    style: "display: flex; align-items: center; gap: 8px;",
-                    div {
-                        // Carries the state as a class like the chapter footer's
-                        // `.save-indicator` does, so "unsupported" can be styled as
-                        // the warning it is rather than reading like ordinary
-                        // "Unsaved".
-                        class: {|| format!("note-save-indicator {}", super::super::surface::shown_status(pane.id, note_save_status))},
-                        {move || match super::super::surface::shown_status(pane.id, note_save_status) {
-                            "opening" => super::super::surface::OPENING.to_string(),
-                            "not-stored" => super::super::surface::NOT_STORED.to_string(),
-                            "saved" if saved_here_only() => {
-                                "Saved on this device".to_string()
-                            }
-                            "saved" => "Saved".to_string(),
-                            "error" => "Save failed — retry".to_string(),
-                            // Kept on this device until the project loads here
-                            // (`local_project::queue_note_save`).
-                            "queued" => "Saved on this device".to_string(),
-                            // Its text could not be given its body name (phase P,
-                            // P7b): it is in a rescued copy on this device, not in
-                            // the note.
-                            "stranded" => "Not saved here — kept as a rescued copy".to_string(),
-                            // The note half of the chapter footer's stall state —
-                            // see `panes::editor` and `pages::book::stall`.
-                            "unsupported" => "Unsaved — unsupported content".to_string(),
-                            "not-opened" => super::super::stall::NOT_OPENED.to_string(),
-                            "not-read" => super::super::surface::NOT_READ.to_string(),
-                            "unreadable" => crate::unreadable::STATUS.to_string(),
-                            // The note is in the trash: its text goes with it, nothing else is
-                            // written there.
-                            "heading-refused" => {
-                                "Text saved \u{2014} the title or colour couldn\u{2019}t be".to_string()
-                            }
-                            _ => "Unsaved".to_string(),
-                        }}
-                    }
-                }
+            {header}
+            if alarm() {
+                div { class: "bar-alarm", role: "status", {move || status_text()} }
             }
 
             if state.read_only.get() {
@@ -1095,7 +1115,7 @@ where
                     Text { size: "sm", weight: "500", "Content" }
                     Space { h: "xs" }
 
-                    {editor_utils::editor_toolbar(__scope, note_handle.get(), book_id.clone(), schedule_note_save)}
+                    {toolbar}
                     }
 
                     {super::super::surface::render_no_text(__scope, pane)}

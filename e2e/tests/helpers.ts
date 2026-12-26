@@ -454,17 +454,17 @@ export async function seedLongChapter(
 }
 
 /**
- * Open the in-editor feedback sidebar. The toggle (a MessageCircle ActionIcon in
- * the editor topbar) only renders once the book has at least one feedback item,
- * so a chapter/editor must already be open and feedback must exist. Clicking it
- * flips `.editor-feedback-sidebar` from `.hidden` to `.visible`.
+ * Open the feedback rail beside the open chapter (`open`: false closes it) by its button,
+ * which is there only once the chapter has feedback.
  */
-export async function openFeedbackSidebar(page: Page) {
-  // The editor topbar has two ActionIcons: back-arrow (first) and the feedback
-  // toggle (last, only present when feedback exists).
-  await page.locator(".editor-topbar .rinch-action-icon").last().click();
-  await expect(page.locator(".editor-feedback-sidebar.visible")).toBeVisible();
+export async function openFeedbackSidebar(page: Page, open = true) {
+  await feedbackButton(page).click();
+  const rail = page.locator(".editor-feedback-sidebar");
+  await (open ? expect(rail).toBeVisible() : expect(rail).toBeHidden());
 }
+
+/** The button of the feedback rail, in the scene editor. */
+export const feedbackButton = (page: Page) => page.locator(".editor-layout").getByRole("button", { name: "Feedback", exact: true });
 
 /**
  * Open a chapter in the editor from its binder row; waits until it's ready.
@@ -499,26 +499,11 @@ export async function typeInEditor(page: Page, text: string) {
 }
 
 /**
- * Explicitly return the collapsed writing-mode chrome (sidebar, topbar,
- * toolbar) before interacting with it.
- *
- * `.book-workspace.is-writing` / `.editor-layout.is-writing` collapse the
- * sidebar to zero width and fade the topbar/toolbar while typing, and — since
- * the idle-return timer was removed — nothing brings them back on its own; the
- * app returns them only on a real pointer move or Escape (see
- * `start_writing`/`stop_writing` in `pages/book/mod.rs`). A real author
- * reaches for the sidebar by moving the mouse toward it, which fires the
- * window `mousemove` listener and restores the chrome before the click ever
- * lands. Playwright's synthetic `.click()` can't do that implicitly: its
- * actionability check refuses to move the pointer at all once it sees the
- * target sits under a `pointer-events: none` ancestor, so clicking a
- * still-collapsed sidebar/toolbar control right after `typeInEditor` would
- * retry until the test times out. Call this first — it is the same
- * "bring it back" affordance the app offers the author directly.
+ * The author done writing: Escape, which closes what is open over the text and, on a phone,
+ * brings back the row of pane stops that typing puts away. Nothing else hides while writing.
  */
 export async function returnChrome(page: Page) {
   await page.keyboard.press("Escape");
-  await expect(page.locator(".book-workspace")).not.toHaveClass(/is-writing/);
 }
 
 /** Open Settings from the dashboard topbar's gear icon. */

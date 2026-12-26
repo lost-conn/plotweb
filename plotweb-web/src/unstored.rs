@@ -76,7 +76,8 @@ const MAX_ENTRY: usize = 512 * 1024;
 /// things of this browser's need room there (the account key, `account.rs`).
 const MAX_ALL: usize = 2 * 1024 * 1024;
 
-/// An entry whose document is gone, and no rescued copy of it either, is dropped after this.
+/// An entry whose document is gone, and no rescued copy of it either, is no longer waited
+/// for after this: it becomes a rescued copy of its own.
 const UNPLACED_FOR_SECS: i64 = 30 * 24 * 60 * 60;
 
 // ── What is typed and not stored ─────────────────────────────────────────────
@@ -579,8 +580,19 @@ async fn restore_pass(store: &DocStore, mut refused: bool) -> (bool, bool, bool)
                 area::remove(&found.key);
             }
             Ok(Took::Unplaced) if crate::platform::now_epoch_secs() - found.entry.at > UNPLACED_FOR_SECS => {
-                log::warn!("local-first: {}: dropping typing whose document is long gone", found.doc_id);
-                area::remove(&found.key);
+                // Its document is not here, or does not read: it cannot be shown, but it is not
+                // dropped either.
+                log::warn!("local-first: {}: keeping typing whose document is long gone aside", found.doc_id);
+                match keep_homeless(store, &found).await {
+                    Ok(()) => {
+                        rescued = true;
+                        area::remove(&found.key);
+                    }
+                    Err(e) => {
+                        refused = true;
+                        log::warn!("local-first: {}: could not keep it yet: {e}", found.doc_id)
+                    }
+                }
             }
             Ok(Took::Unplaced) => {
                 unplaced = true;
@@ -608,6 +620,18 @@ enum Took {
     Rescued,
     /// Nothing here holds the document it was typed into.
     Unplaced,
+}
+
+/// Keep what `found` holds as a rescued copy: its updates, and the document they are to if
+/// the entry has it. (An entry that is not even hex holds nothing.)
+async fn keep_homeless(store: &DocStore, found: &Found) -> StorageResult<()> {
+    let base = found.entry.base.as_deref().and_then(from_hex).unwrap_or_default();
+    let deltas: Vec<Vec<u8>> = found.entry.deltas.iter().filter_map(|d| from_hex(d)).collect();
+    if !deltas.is_empty() {
+        let doc = PersistedDoc { snapshot: base, deltas };
+        crate::local_store::keep_homeless(store.backend(), &found.doc_id, &doc).await?;
+    }
+    Ok(())
 }
 
 async fn take_in(store: &DocStore, found: &Found) -> StorageResult<Took> {
@@ -1139,6 +1163,12 @@ mod tests {
         area::set(&key, &serde_json::to_string(&entry).unwrap());
         now(restore(&d.store));
         assert!(area::all().is_empty());
+        // Nor dropped: kept as it is, though there is nothing to show it with.
+        let backend = d.store.backend();
+        let kept = now(crate::local_store::rescued_copies_in(backend)).unwrap();
+        assert_eq!(kept.len(), 1);
+        let copy = now(crate::local_store::read_rescued_copy_in(backend, &kept[0].0, &kept[0].1)).unwrap().unwrap();
+        assert_eq!((copy.snapshot.len(), copy.deltas.len()), (0, 1));
     }
 
     #[test]
