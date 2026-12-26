@@ -18,7 +18,7 @@ use crate::store::AppStore;
 
 use super::bars_model::{Event, PAGE, Place};
 use super::state::{BookState, PaneState};
-use super::{columns, stage, tap_through, tools};
+use super::{columns, scene_card, stage, tap_through, tools};
 
 /// How long the pointer rests on a handle before the bar comes up: one passing over, on its
 /// way to a line of the text, brings nothing up between it and the line.
@@ -61,7 +61,7 @@ pub(super) fn class(state: BookState, store: AppStore, at: Place, base: &str) ->
 
 /// Whether something opened from `bar` is still open, away from the bar itself (what has the
 /// keyboard in the bar needs no saying).
-fn in_use(state: BookState, bar: Bar) -> bool {
+fn in_use(state: BookState, store: AppStore, (bar, pane): Place) -> bool {
     match bar {
         Bar::Sidebar => {
             state.binder_menu.with(|m| m.is_some())
@@ -75,7 +75,9 @@ fn in_use(state: BookState, bar: Bar) -> bool {
                 || state.dup_ms.with(|m| m.is_some())
                 || state.show_book_settings_modal.get()
         }
-        Bar::Header | Bar::Toolbar => false,
+        // The scene card's pickers, and its sheet.
+        Bar::Header => state.pane(pane).is_some_and(|p| scene_card::in_use(state.at(p), store)),
+        Bar::Toolbar => false,
     }
 }
 
@@ -83,12 +85,7 @@ fn in_use(state: BookState, bar: Bar) -> bool {
 pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppStore) {
     let on_escape = rinch_core::push_dismiss_handler(0, move || state.live() && escape(state, store));
     __scope.on_cleanup(move || drop(on_escape));
-    let used = Memo::new(move || in_use(state, Bar::Sidebar));
-    __scope.create_effect(move || {
-        if !used.get() {
-            keyboard_moved(state, store, SIDEBAR);
-        }
-    });
+    let_go_unused(__scope, state, store, SIDEBAR);
     // A sheet is not a bar that is up.
     let away = Memo::new(move || collapsed(state, store, Bar::Sidebar));
     __scope.create_effect(move || {
@@ -97,6 +94,16 @@ pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppSto
         }
     });
     watch(state, store);
+}
+
+/// Once what was opened from the bar at `at` is closed, it may be nothing holds it up.
+fn let_go_unused(__scope: &mut RenderScope, state: BookState, store: AppStore, at: Place) {
+    let used = Memo::new(move || in_use(state, store, at));
+    __scope.create_effect(move || {
+        if !used.get() {
+            keyboard_moved(state, store, at);
+        }
+    });
 }
 
 /// Follow what kind of pointer it is (web; the desktop has a mouse). Before rinch says that
@@ -139,7 +146,7 @@ fn hear(state: BookState, store: AppStore, at: Place, event: Event) -> bool {
             return false;
         }
         let mut bars = state.bars.get();
-        let changed = bars.hear(at, event, in_use(state, at.0));
+        let changed = bars.hear(at, event, in_use(state, store, at));
         if changed {
             // Not left in what is no longer shown: a button pressed there had it.
             let let_go = event != Event::Escape && bars.up(at).is_none() && keyboard_in(state, at) == Some(Part::Bar);
@@ -234,12 +241,17 @@ pub(super) fn keyboard_moved(state: BookState, store: AppStore, at: Place) {
     if untracked(|| !up(state, at)) {
         return;
     }
+    let ask = move || {
+        if state.live() {
+            let gone = keyboard_in(state, at).is_none();
+            hear(state, store, at, if gone { Event::KeyboardLeft } else { Event::Unused });
+        }
+    };
+    // Two turns: what closes (a picker, the synopsis' field) gives the keyboard back in the
+    // first.
     rinch_core::reactive::unowned(|| {
         rinch_core::set_timeout(0, move || {
-            if state.live() {
-                let gone = keyboard_in(state, at).is_none();
-                hear(state, store, at, if gone { Event::KeyboardLeft } else { Event::Unused });
-            }
+            rinch_core::reactive::unowned(|| rinch_core::set_timeout(0, ask));
         })
     });
 }
@@ -448,6 +460,7 @@ pub(super) fn slot(
             state.bars.update(|b| b.gone(at));
         }
     });
+    let_go_unused(__scope, state, store, at);
     let base = format!("bar-slot {}-slot", bar.name());
     rsx! {
         div {
@@ -527,6 +540,9 @@ pub(super) const BARS_CSS: &str = r#"
     background: var(--pw-color-deep); border-bottom: 1px solid var(--rinch-color-border);
 }
 .bar > :first-child { flex: 1; min-width: 0; }
+/* The header is as tall as the scene card makes it: its button stays on the title's line. */
+.header-slot > .bar { align-items: flex-start; }
+.header-slot > .bar > .bar-toggle { margin-top: 11px; }
 .bar-toggle {
     flex: none; display: flex; align-items: center; justify-content: center;
     width: 28px; height: 28px; margin-right: 10px;
@@ -568,6 +584,7 @@ pub(super) const BARS_CSS: &str = r#"
 @media (any-pointer: coarse) {
     .bar-slot.is-away > .bar-handle { height: 28px; }
     .bar-toggle { width: 36px; height: 36px; }
+    .header-slot > .bar > .bar-toggle { margin-top: 7px; }
     .bar-grip { width: 48px; height: 4px; }
 }
 @media (hover: none) { .bar-handle:hover .bar-grip { background: var(--rinch-color-placeholder); opacity: .6; } }

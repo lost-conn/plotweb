@@ -284,7 +284,7 @@ pub(super) fn back_to_scene(state: BookState, store: AppStore) {
     let Some((scene, top)) = pane.timeline_back.get() else { return };
     pane.timeline_back.set(None);
     super::scene_card::return_to_scene(state, store, &scene, top);
-    super::scene_card::focus_when(state);
+    super::scene_card::focus_when(state, store);
 }
 
 /// The scenes a time may be placed against besides `notes`

@@ -577,3 +577,75 @@ fn a_rescue_carries_a_reorder_and_names_the_list_edits_it_cannot_carry() {
     assert_eq!(dropped.len(), 1, "{dropped:?}");
     assert!(dropped[0].contains("Polished"), "{dropped:?}");
 }
+
+/// An empty card's chips, and those of one with every field and four in its cast.
+fn chips(full: bool) -> Vec<f32> {
+    let add = |label| chip_px(label, "+ ", false);
+    if !full {
+        return vec![add("POV"), add("Where"), add("When"), add("Status"), chip_px("Words", "1,204", false), add("With")];
+    }
+    let mut chips = vec![
+        chip_px("POV", "Ines Varga", true),
+        chip_px("Where", "The Salt Flats", true),
+        chip_px("When", "14 Frostmonth 1206", true),
+    ];
+    chips.extend(["Tamsin Holt", "The Archivist", "Old Benno", "Captain Reyes"].map(|n| chip_px("With", n, true)));
+    chips.extend([chip_px("Status", "draft", true), chip_px("Words", "12,204", false), add("With")]);
+    chips
+}
+
+#[test]
+fn the_title_gives_way_then_the_chips_then_the_card_goes_under_it() {
+    let long = "The morning the marker stones were counted twice, and what was found";
+    let (empty, full) = (chips(false), chips(true));
+    let at = |pane, title, chips| header_place(pane, title, CardShape::Whole(chips));
+    // Room for both: the title has what it wants.
+    assert_eq!(at(1900.0, long, &empty), HeaderPlace::Beside(TITLE_MAX as u32));
+    assert_eq!(at(1160.0, "Dawn", &empty), HeaderPlace::Beside(TITLE_MIN as u32));
+    // Less: it is cut, the chips stay on their line.
+    let HeaderPlace::Beside(cut) = at(1100.0, long, &empty) else { panic!("under the title") };
+    assert!((TITLE_MIN as u32..TITLE_MAX as u32).contains(&cut), "{cut}");
+    assert_eq!(lines(&empty, 1100.0 - HEADER_OWN - cut as f32), 1);
+    // A full card: two lines beside the title, then under it.
+    assert!(lines(&full, 1160.0 - HEADER_OWN - TITLE_MIN) == 2);
+    assert_eq!(at(1160.0, long, &full), HeaderPlace::Beside(TITLE_MIN as u32));
+    // A short title needs less, so its card stays on one line for longer.
+    let HeaderPlace::Beside(short) = at(800.0, "Dawn", &empty) else { panic!("under the title") };
+    assert!((short as f32) < TITLE_MIN && lines(&empty, 800.0 - HEADER_OWN - short as f32) == 1, "{short}");
+    assert_eq!(at(800.0, "Dawn", &full), HeaderPlace::Below);
+    assert_eq!(at(560.0, "Dawn", &empty), HeaderPlace::Below);
+}
+
+#[test]
+fn the_card_never_comes_back_beside_the_title_as_the_pane_gets_narrower() {
+    for chips in [chips(false), chips(true)] {
+        for title in ["", "Dawn", "A title of a length that wants more than the least there is"] {
+            let mut below = false;
+            for pane in (200..2400).rev() {
+                match header_place(pane as f32, title, CardShape::Whole(&chips)) {
+                    HeaderPlace::Below => below = true,
+                    HeaderPlace::Beside(title_px) => {
+                        assert!(!below, "beside again at {pane}");
+                        assert!(title_px as f32 >= TITLE_LEAST);
+                        assert!(pane as f32 - HEADER_OWN - title_px as f32 >= CARD_MIN, "{pane}: {title_px}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn two_synopses_have_the_whole_header_and_a_folded_card_little() {
+    assert_eq!(header_place(2000.0, "Dawn", CardShape::Conflict), HeaderPlace::Below);
+    assert_eq!(header_place(700.0, "Dawn", CardShape::Folded), HeaderPlace::Beside(TITLE_MIN as u32));
+    assert_eq!(header_place(400.0, "Dawn", CardShape::Folded), HeaderPlace::Below);
+}
+
+#[test]
+fn the_synopsis_field_opens_as_tall_as_its_text_within_reason() {
+    assert_eq!(field_rows("", 600.0), 2);
+    assert_eq!(field_rows("A line.\n\nAnother.\nAnd one.", 600.0), 4);
+    assert_eq!(field_rows(&"word ".repeat(80), 600.0), 5);
+    assert_eq!(field_rows(&"word ".repeat(400), 300.0), 10);
+}

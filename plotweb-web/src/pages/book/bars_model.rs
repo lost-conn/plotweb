@@ -104,7 +104,8 @@ fn after(was: Option<Up>, event: Event, in_use: bool) -> Option<Up> {
         Event::PointerCame => return Some(Up { pointer: true, ..up }),
         Event::KeyboardCame(tabbed) => return Some(Up { keyboard: true, tabbed: up.tabbed || tabbed, ..up }),
         Event::PointerLeft => Up { pointer: false, ..up },
-        Event::KeyboardLeft => Up { keyboard: false, tabbed: false, ..up },
+        // In what was opened from it, the keyboard is still on its way through the bar.
+        Event::KeyboardLeft => Up { keyboard: false, tabbed: up.tabbed && in_use, ..up },
         Event::Unused => up,
         Event::Escape if in_use => up,
         Event::Escape => return None,
@@ -181,6 +182,11 @@ mod tests {
         bars.hear(HEADER, KeyboardLeft, false);
         bars.hear(HEADER, KeyboardCame(false), false);
         assert!(!bars.up(HEADER).unwrap().tabbed, "a click in a field is not the handle");
+        // Through a picker opened from the bar, and back.
+        bars.hear(HEADER, KeyboardCame(true), false);
+        bars.hear(HEADER, KeyboardLeft, true);
+        bars.hear(HEADER, KeyboardCame(false), false);
+        assert!(bars.up(HEADER).unwrap().tabbed);
     }
 
     #[test]

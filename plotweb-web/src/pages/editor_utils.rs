@@ -454,12 +454,17 @@ pub const EDITOR_CSS: &str = r#"
     height: 100%;
 }
 
+.header-row { display: flex; align-items: flex-start; }
+.header-row > .editor-topbar { flex: 1; min-width: 0; }
+.header-row > .feedback-button { margin-top: 13px; }
 .editor-topbar {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0 24px;
     padding: 8px 12px 8px 20px;
 }
+.editor-topbar.has-card { padding-bottom: 5px; }
+.editor-topbar.card-below { flex-direction: column; align-items: stretch; }
 
 .editor-topbar-left {
     display: flex;
@@ -470,7 +475,9 @@ pub const EDITOR_CSS: &str = r#"
        longer chapter title. */
     flex: 1;
     min-width: 0;
+    min-height: 34px;
 }
+.card-below > .editor-topbar-left { flex: none; }
 
 .toolbar {
     display: flex;

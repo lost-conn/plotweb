@@ -41,8 +41,8 @@ pub(super) const COLUMNS_CSS: &str = r#"
     content: ""; display: block; height: 1px; width: calc(100% + 24px); break-before: column;
 }
 .editor-scroll[data-columns] > #editor-main > [data-pm-editor] img { max-height: var(--pw-column-height); }
-/* The scene's card and the footer as wide as the spread, which is never wider than this. */
-.editor-layout:has(.editor-scroll[data-columns]) :is(.scene-card, .editor-footer) {
+/* The footer as wide as the spread, which is never wider than this. */
+.editor-layout:has(.editor-scroll[data-columns]) .editor-footer {
     max-width: calc(2 * (var(--pw-measure) - 48px)); padding-left: 24px; padding-right: 24px;
 }
 .columns-pager { display: flex; align-items: center; gap: 2px; font-size: 12px; color: var(--rinch-color-dimmed); }

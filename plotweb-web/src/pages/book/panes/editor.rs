@@ -1,5 +1,5 @@
-//! Editor pane: the chapter prose surface, its topbar (title, word count, save
-//! status) and the feedback sidebar. Also home to
+//! Editor pane: the chapter prose surface, its header (title, scene card), its footer (word
+//! count, save status) and the feedback rail. Also home to
 //! `scroll_to_text_in_editor` (which highlights the words: `quote_highlight`), shared with the
 //! feedback cards (`super::super::feedback`) that jump into this pane.
 
@@ -12,10 +12,11 @@ use crate::rinch_backend::{Editor, ScrollAlign};
 
 use super::super::quote_highlight;
 use super::super::sigils;
-use super::super::bars;
+use super::super::{bars, scene_card};
 use super::super::state::{BookState, PaneState, SpellMenu};
 use super::super::BookPane;
 use crate::chrome_settings::Bar;
+use crate::scene_card_model::HeaderPlace;
 use crate::store::AppStore;
 use super::super::feedback::editor_feedback_item;
 
@@ -289,23 +290,38 @@ where
         super::super::columns::turn(pane.id, by);
     };
 
+    let chips = scene_card::chips(state, store);
+    let place = scene_card::header_place(state, store, chips);
     let header = rsx! {
-        div { class: "editor-topbar",
-            div { class: "editor-topbar-left",
-                ActionIcon {
-                    variant: "subtle",
-                    onclick: go_back_to_chapters,
-                    {render_tabler_icon(__scope, TablerIcon::ArrowLeft, TablerIconStyle::Outline)}
-                }
-                if state.read_only.get() {
-                    div { class: "editor-title-read", {move || chapter_title.get()} }
-                } else {
-                    TextInput {
-                        class: "editor-title-input",
-                        value_fn: move || chapter_title.get(),
-                        oninput: move |v: String| save_chapter_title_inline(v),
+        div { class: "header-row",
+            div {
+                class: {move || match place.get() {
+                    None => "editor-topbar",
+                    Some(HeaderPlace::Beside(_)) => "editor-topbar has-card",
+                    Some(HeaderPlace::Below) => "editor-topbar has-card card-below",
+                }},
+                div {
+                    class: "editor-topbar-left",
+                    style: {move || match place.get() {
+                        Some(HeaderPlace::Beside(px)) => format!("flex: 0 0 {px}px;"),
+                        _ => String::new(),
+                    }},
+                    ActionIcon {
+                        variant: "subtle",
+                        onclick: go_back_to_chapters,
+                        {render_tabler_icon(__scope, TablerIcon::ArrowLeft, TablerIconStyle::Outline)}
+                    }
+                    if state.read_only.get() {
+                        div { class: "editor-title-read", {move || chapter_title.get()} }
+                    } else {
+                        TextInput {
+                            class: "editor-title-input",
+                            value_fn: move || chapter_title.get(),
+                            oninput: move |v: String| save_chapter_title_inline(v),
+                        }
                     }
                 }
+                {scene_card::render(__scope, state, store, chips)}
             }
             // Beside the text's own tools, unless there are none to stand beside.
             if !toolbar_drawn(state, pane) && !current_chapter_feedback().is_empty() {
@@ -383,10 +399,9 @@ where
                 {super::super::binder::render_editor_banner(__scope, state, store, pane)}
             }
 
-            // The scene card (P8b): chips and synopsis, folded to a line on a phone.
-            // Hidden on a book that can only be read here, and on a node without one.
-            {super::super::scene_card::render(__scope, state, store)}
-            {super::super::scene_card::render_picker(__scope, state, store)}
+            // What the scene card in the header opens (P8b), over the page.
+            {scene_card::render_sheet(__scope, state, store, chips)}
+            {scene_card::render_picker(__scope, state, store)}
 
             // Not drawn (CSS, `.is-read-only`) in a book that can only be read, nor while
             // there is no text to format (`surface::toolbar_style`).

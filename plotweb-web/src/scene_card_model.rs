@@ -381,6 +381,99 @@ pub fn folded(card: &CardView, when: &str) -> Vec<(&'static str, String)> {
     out
 }
 
+// ── Its place in the header ──────────────────────────────────────────────────
+
+/// Where the card stands in the editor's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderPlace {
+    /// At the right of the title, which has this many px (its back arrow included).
+    Beside(u32),
+    /// Under the title, the header's whole width.
+    Below,
+}
+
+/// What the header has to find room for beside the title.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CardShape<'a> {
+    /// The one line of a short pane.
+    Folded,
+    /// The chips' widths ([`chip_px`]), and the synopsis.
+    Whole(&'a [f32]),
+    /// Two devices' synopses, both to be read.
+    Conflict,
+}
+
+/// Its back arrow included: the least a title has beside a card, what one is never cut below
+/// (a shorter one has what it needs), and what none is given beyond.
+const TITLE_LEAST: f32 = 160.0;
+const TITLE_MIN: f32 = 240.0;
+const TITLE_MAX: f32 = 520.0;
+/// The narrowest a synopsis is worth reading in, and a folded card.
+const CARD_MIN: f32 = 420.0;
+const FOLD_MIN: f32 = 220.0;
+/// The header's own: its padding, the gap before the card, the collapse button.
+const HEADER_OWN: f32 = 108.0;
+/// Between two chips, and the widest one is drawn (`.scene-card .sc-chip`).
+const CHIP_GAP: f32 = 6.0;
+const CHIP_MAX: f32 = 280.0;
+
+/// About how wide a chip is drawn: a guess from its letters, on the wide side, so that the
+/// place is known before anything is drawn. Wrong, a chip is on a line more or fewer.
+pub fn chip_px(label: &str, value: &str, edit: bool) -> f32 {
+    let letters = (label.chars().count() + value.chars().count()) as f32;
+    (letters * 7.4 + 24.0 + if edit { 20.0 } else { 0.0 }).min(CHIP_MAX)
+}
+
+/// How many lines chips this wide take in `width`.
+fn lines(chips: &[f32], width: f32) -> usize {
+    let (mut lines, mut at) = (1, 0.0);
+    for chip in chips {
+        if at > 0.0 && at + chip > width {
+            lines += 1;
+            at = 0.0;
+        }
+        at += chip + CHIP_GAP;
+    }
+    lines
+}
+
+/// The card's place in the header of a pane drawn `pane` px wide. What gives way, in this
+/// order: the title, down to its least; the chips, onto a second line; and then the card
+/// goes under the title.
+pub fn header_place(pane: f32, title: &str, card: CardShape) -> HeaderPlace {
+    let room = pane - HEADER_OWN;
+    // In steps, so that not every letter typed in the title moves the card.
+    let wanted = ((title.chars().count() as f32 * 9.0 + 80.0) / 40.0).ceil() * 40.0;
+    let least = wanted.clamp(TITLE_LEAST, TITLE_MIN);
+    let wanted = wanted.clamp(TITLE_MIN, TITLE_MAX);
+    let beside = |card: f32| HeaderPlace::Beside(wanted.min(room - card).max(least).floor() as u32);
+    match card {
+        CardShape::Conflict => HeaderPlace::Below,
+        CardShape::Folded if room - FOLD_MIN < least => HeaderPlace::Below,
+        CardShape::Folded => beside(FOLD_MIN),
+        CardShape::Whole(chips) => {
+            let one_line = chips.iter().map(|c| c + CHIP_GAP).sum::<f32>().max(CARD_MIN);
+            if room - one_line >= least {
+                beside(one_line)
+            } else if room - CARD_MIN < least || lines(chips, room - least) > 2 {
+                HeaderPlace::Below
+            } else if room - wanted >= CARD_MIN && lines(chips, room - wanted) <= 2 {
+                HeaderPlace::Beside(wanted as u32)
+            } else {
+                HeaderPlace::Beside(least as u32)
+            }
+        }
+    }
+}
+
+/// How many lines the synopsis field opens with in `width` px: enough for `text`, within
+/// reason.
+pub fn field_rows(text: &str, width: f32) -> usize {
+    let per_line = ((width - 18.0) / 7.0).max(20.0);
+    let lines: f32 = text.split('\n').map(|l| (l.chars().count() as f32 / per_line).ceil().max(1.0)).sum();
+    (lines as usize).clamp(2, 10)
+}
+
 /// The binder row's tooltip line for a card: "draft · POV Ines Varga" (Q6).
 pub fn row_tip(status: Option<&StatusView>, pov: Option<&str>) -> String {
     let mut parts = Vec::new();

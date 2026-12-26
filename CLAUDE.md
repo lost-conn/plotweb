@@ -65,9 +65,13 @@ cards alone), `check_legacy` ignores it (a card never makes a book non-flat). `c
 are shared with the client (P8c).
 **The card in the client (P8b)**: `plotweb-web/src/pages/book/scene_card.rs` (UI) over
 `plotweb-web/src/scene_card_model.rs` (pure: the view, chips, pickers' candidates (notes without
-a card, entities first), patches that name **only what changed**, and `carry_cards`). Above the
-prose in the chapter editor for any node with a card, editable only in an open binder book
-(none in `plain_list`); on a phone (≤768px) it folds to one line and opens as a sheet. Writes
+a card, entities first), patches that name **only what changed**, and `carry_cards`). In the
+manuscript editor's header, at the right of the title, for any node with a card, editable only in an open binder book
+(none in `plain_list`). By the **pane's** drawn width the title gives way (cut with "…"), then the chips (a second line),
+then the card goes under the title: `scene_card_model::header_place`, the one rule, which reckons chips from their
+letters and never measures what is drawn. The synopsis is one line there until it is pressed; two of them in conflict are
+whole, under the title. On a phone (≤768px) and in a short pane it folds to one line and opens as a sheet. The sheet and
+the pickers are drawn **outside** the header, which may be collapsed (`scene_card::in_use` holds it up). Writes
 are `local_project::set_card` (`card::set` via `local_book::edit_native`, never REST); the
 synopsis saves on Enter, blur, a pause or the page hiding (cut to 2,000 characters with a notice),
 Escape puts back what it said when the field opened (only over exactly what that field last

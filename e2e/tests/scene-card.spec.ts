@@ -313,6 +313,12 @@ test("two devices offline: both cast members land, and a synopsis conflict shows
     await expect(card(p).locator(".sc-full .sc-also")).toBeVisible({ timeout: 60_000 });
   }
   // Both texts are on screen; keep the other one on the first device.
+  // They have the header's whole width, under the title, and the room they need.
+  const title = (await page.locator(".editor-layout .editor-topbar-left").boundingBox())!;
+  const both = (await card(page).boundingBox())!;
+  expect(both.y).toBeGreaterThanOrEqual(title.y + title.height - 1);
+  await expect(card(page).locator(".sc-full .sc-syn")).toHaveCSS("white-space", "pre-wrap");
+  if (process.env.SHOT_DIR) await page.screenshot({ path: `${process.env.SHOT_DIR}/card-conflict.png` });
   const shown = (await card(page).locator(".sc-full .sc-syn").textContent())!.trim();
   const other = (await card(page).locator(".sc-full .sc-also-text").first().textContent())!.trim();
   expect([shown, other].sort()).toEqual(["Written on the first device.", "Written on the second device."]);

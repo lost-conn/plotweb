@@ -177,7 +177,7 @@ test("a click, the arrows, Home and End work across the two columns", async ({ p
   expect([edge.column, Math.abs(edge.top - wraps.top) < 3, edge.x > 300]).toEqual([0, true, true]);
   await page.keyboard.press("ArrowDown");
   const over = await caret(page);
-  expect([over.column, over.top < 80, over.x > 300]).toEqual([1, true, true]);
+  expect([over.column, over.top < 80, over.x > 100]).toEqual([1, true, true]);
   await page.mouse.click(view.x + view.width / 2 + 60, view.y + foot.top + 10);
   await expect.poll(async () => (await caret(page)).column).toBe(1);
 

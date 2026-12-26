@@ -2125,6 +2125,8 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     transition: border-color 0.15s;
 }
 
+.editor-title-input input:not(:focus) { text-overflow: ellipsis; }
+
 .editor-title-input input:focus {
     border-bottom-color: var(--rinch-color-teal-6) !important;
 }
@@ -2651,6 +2653,7 @@ pub(super) const BINDER_CSS: &str = r#"
 .text-unreadable-title { font-weight: 600; margin-bottom: 4px; }
 .plain-actions { margin-top: 14px; }
 .editor-title-read, .note-title-read { flex: 1; min-width: 0; font-weight: 600; font-size: 16px; padding: 2px 4px; }
+.editor-title-read { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .note-facet-when-read { font-size: 13px; color: var(--rinch-color-placeholder); }
 /* An editor waiting for its text takes no typing for a moment (`local_store`, "An editor
    waiting for its text"); rinch hides a read-only editor's placeholder, which would blink.
@@ -2661,13 +2664,17 @@ pub(super) const BINDER_CSS: &str = r#"
 .book-workspace.is-read-only .note-edit-tools { display: none; }
 
 /* The scene card (P8b; mockup `.chips`, `.chip`, `.pill`, `.syn`, `.cards`, `.sc`). */
-/* In the prose column under the title (the mockup's `.doc`): the editor's measure and
-   its 48px side padding, centred as `.editor-content` is, so the card reads as the
-   scene's own heading matter, not as a second toolbar. */
+/* In the editor's header, beside the title or under it (`scene_card_model::header_place`). */
 .scene-card {
-    width: 100%; max-width: var(--pw-measure); margin: 0 auto;
-    padding: 6px 48px 4px; flex-shrink: 0; overflow: hidden; max-height: 400px;
+    flex: 1; min-width: 0; max-height: 400px; overflow-x: hidden; overflow-y: auto;
+    /* Room for the ring of what has the keyboard. */
+    margin: 0 -4px; padding: 4px 4px 0;
 }
+.scene-card :is(.sc-syn, .sc-syn-input):focus-visible { outline-offset: -2px; }
+.card-below > .scene-card { flex: none; padding-top: 2px; }
+.scene-card .sc-chip { max-width: 280px; }
+/* One line of it, until it is pressed. */
+.scene-card .sc-syn:not(.whole) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sc-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .sc-chip-slot, .sc-opt-slot { display: contents; }
 .sc-chip {
@@ -2814,7 +2821,9 @@ pub(super) const BINDER_CSS: &str = r#"
 
 @media (max-width: 768px) {
     /* The card folds to one line under the title; a tap opens it as a bottom sheet. */
-    .scene-card { max-width: none; padding: 2px 12px 4px; }
+    .editor-topbar.has-card { flex-direction: column; align-items: stretch; }
+    .has-card > .editor-topbar-left { flex: none !important; }
+    .has-card > .scene-card { flex: none; margin: 0; padding: 0; }
     .scene-card > .sc-full { display: none; }
     .sc-fold {
         display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; overflow: hidden;
@@ -3055,15 +3064,18 @@ pub(super) const STAGE_CSS: &str = r#"
 .pane.is-short.off .toolbar-slot { display: none; }
 /* What is left of the editor's chrome, kept to one short line each: the prose needs the room.
    The save line goes while another pane has the focus (the strip's dot still says it). */
-.pane.is-short .editor-topbar { padding-top: 0; padding-bottom: 0; max-height: 32px; overflow: hidden; }
+.pane.is-short .editor-topbar { padding-top: 0; padding-bottom: 0; }
+.pane.is-short .editor-topbar-left { min-height: 32px; max-height: 32px; overflow: hidden; }
 .pane.is-short .bar-toggle { width: 24px; height: 24px; }
+.pane.is-short .header-slot > .bar > .bar-toggle { margin-top: 4px; }
 .pane.is-short .editor-title-input input { font-size: 14px; padding-top: 0; padding-bottom: 0; }
 .pane.is-short .editor-title-read { font-size: 14px; padding-top: 0; padding-bottom: 0; }
 .pane.is-short .toolbar { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; max-height: 34px; }
 .pane.is-short .editor-content { padding-top: 10px; padding-bottom: 10px; }
 .pane.is-short .editor-footer { padding: 0 24px 2px; }
 .pane.is-short.off .editor-footer { display: none; }
-.pane.is-short .scene-card { padding-top: 2px; padding-bottom: 2px; }
+.pane.is-short .scene-card { padding: 4px 4px 0; }
+.pane.is-short .card-below > .scene-card { padding: 0 4px 2px; }
 .pane.is-short .scene-card > .sc-full { display: none; }
 .pane.is-short .sc-fold {
     display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; overflow: hidden;
