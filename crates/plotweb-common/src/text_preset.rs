@@ -43,6 +43,8 @@
 //! Pure strings and JSON: the editor schema that holds the mark is `plotweb-text`'s, the
 //! project's keys are `plotweb_crdt::project::presets`'s.
 
+pub mod list;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};

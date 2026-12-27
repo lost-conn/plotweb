@@ -256,7 +256,7 @@ const holds = (pane: ReturnType<typeof editor>) =>
 async function tryToEdit(page: Page, pane: ReturnType<typeof editor>) {
   const text = await holds(pane);
   const toolbar = page.locator(".toolbar:visible");
-  await toolbar.locator("button").nth(5).click(); // H1
+  await toolbar.getByRole("button", { name: "Heading 1" }).click();
   await pane.locator("[data-pm-editor]").click();
   await page.keyboard.press("Control+End");
   await page.keyboard.type("Typed early.");

@@ -34,11 +34,6 @@ fn put(p: &mut Project, preset: &Preset) {
     p.change(|p| set(p, preset)).unwrap();
 }
 
-fn delete(p: &mut Project, id: &str) {
-    let meta = get_obj(p.doc(), &ROOT, "meta").unwrap();
-    p.doc_mut().delete(&meta, format!("{KEY_PREFIX}{id}")).unwrap();
-}
-
 fn listed(p: &Project) -> Vec<(String, Option<String>)> {
     list(p).into_iter().map(|p| (p.id, p.look.font)).collect()
 }
@@ -74,7 +69,7 @@ fn what_two_devices_do_to_different_presets_all_lands() {
     let (mut a, mut b) = (copy(&mut server), copy(&mut server));
     put(&mut a, &preset("letter", "Karla", 1));
     put(&mut a, &preset("new-a", "Lato", 3));
-    delete(&mut b, "log");
+    b.change(|p| remove(p, "log")).unwrap();
     put(&mut b, &preset("new-b", "Arvo", 4));
     push(&mut server, &mut a).unwrap();
     push(&mut server, &mut b).unwrap();
@@ -91,7 +86,7 @@ fn one_preset_edited_on_two_devices_settles_and_an_edit_outlives_a_delete() {
     let (mut a, mut b, mut c) = (copy(&mut server), copy(&mut server), copy(&mut server));
     put(&mut a, &preset("letter", "Karla", 1));
     put(&mut b, &preset("letter", "Lato", 1));
-    delete(&mut c, "letter");
+    c.change(|p| remove(p, "letter")).unwrap();
     for device in [&mut a, &mut b, &mut c] {
         push(&mut server, device).unwrap();
     }
@@ -195,4 +190,62 @@ fn there_is_an_end_to_them() {
     let mut d = copy(&mut server);
     put(&mut d, &preset("b1", "Arvo", 1));
     push(&mut server, &mut d).unwrap();
+}
+
+#[test]
+fn an_edit_is_of_the_preset_as_it_is_now() {
+    let mut p = book();
+    let look = |font: &str| Look { font: Some(font.into()), size: None };
+    p.change(|p| add(p, "a", "A", look("Lora"))).unwrap();
+    p.change(|p| add(p, "b", "B", Look::default())).unwrap();
+    p.change(|p| shift(p, "b", true)).unwrap();
+    assert_eq!(list(&p).into_iter().map(|p| p.id).collect::<Vec<_>>(), ["b", "a"]);
+    assert!(p.change(|p| change(p, "a", Change::Size(Some("huge".into())))).unwrap());
+    let a = list(&p).remove(1);
+    assert_eq!((a.name.as_str(), a.look.font.as_deref(), a.look.size.as_deref()), ("A", Some("Lora"), Some("huge")));
+    // Refused whole: nothing of it is kept.
+    assert!(p.change(|p| change(p, "a", Change::Name(" ".into()))).is_err());
+    assert!(p.change(|p| add(p, "c", "", Look::default())).is_err());
+    assert_eq!(list(&p).len(), 2);
+
+    // Deleted and brought back: the same id, look and place.
+    let gone = p.change(|p| remove(p, "a")).unwrap().unwrap();
+    assert_eq!(gone, a);
+    assert!(!p.change(|p| change(p, "a", Change::Name("Late".into()))).unwrap());
+    assert_eq!(p.change(|p| remove(p, "a")).unwrap(), None);
+    p.change(|p| put_back(p, &gone)).unwrap();
+    assert_eq!(list(&p)[1], a);
+    p.change(|p| change(p, "a", Change::Name("Edited".into()))).unwrap();
+    p.change(|p| put_back(p, &gone)).unwrap();
+    assert_eq!(list(&p)[1].name, "Edited", "one that is there stays");
+}
+
+/// Edits made here go onto the server's copy, which nothing else of theirs leaves.
+#[test]
+fn the_edits_made_here_are_carried() {
+    let mut base = book();
+    for (n, id) in ["a", "b", "c"].iter().enumerate() {
+        put(&mut base, &preset(id, "Lora", n as u64));
+    }
+    let (mut ours, mut fresh) = (copy(&mut base), copy(&mut base));
+    ours.change(|p| change(p, "a", Change::Font(Some("Karla".into())))).unwrap();
+    ours.change(|p| remove(p, "b")).unwrap();
+    ours.change(|p| add(p, "mine", "Mine", Look::default())).unwrap();
+    fresh.change(|p| add(p, "theirs", "Theirs", Look::default())).unwrap();
+    fresh.change(|p| change(p, "a", Change::Name("Letter".into()))).unwrap();
+    let stored = fresh.doc().clone();
+    assert_eq!(carry(&base, &ours, &mut fresh).unwrap(), []);
+    let got: Vec<_> = list(&fresh).into_iter().map(|p| (p.id, p.name, p.look.font)).collect();
+    let row = |id: &str, name: &str, font: Option<&str>| (id.to_string(), name.to_string(), font.map(str::to_string));
+    let want = [
+        row("a", "Letter", Some("Karla")), row("c", "C", Some("Lora")),
+        row("mine", "Mine", None), row("theirs", "Theirs", None),
+    ];
+    assert_eq!(got, want);
+    check_push(&stored, fresh.doc(), |_| false).unwrap();
+    // Again, and with nothing done here: not a write.
+    let heads = fresh.doc_mut().get_heads();
+    assert_eq!(carry(&base, &ours, &mut fresh).unwrap(), []);
+    assert_eq!(carry(&base, &base, &mut fresh).unwrap(), []);
+    assert_eq!(fresh.doc_mut().get_heads(), heads);
 }

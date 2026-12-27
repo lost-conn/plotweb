@@ -19,6 +19,7 @@ pub(super) mod manuscript;
 pub(super) mod ms_halves;
 pub(super) mod note_editor;
 pub(super) mod notes;
+pub(super) mod text_presets;
 pub(super) mod timeline;
 pub(super) mod timeline_spine;
 pub(super) mod typography;

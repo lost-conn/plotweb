@@ -426,6 +426,27 @@ pub const EDITOR_CSS: &str = r#"
     text-overflow: ellipsis;
 }
 
+/* The list of text presets (`book::preset_menu`): placed under its button, over everything. */
+.tpm-backdrop { position: fixed; inset: 0; z-index: var(--pw-z-popover); }
+.tpm {
+    position: fixed; z-index: calc(var(--pw-z-popover) + 1); box-sizing: border-box; padding: 4px;
+    overflow-y: auto; overflow-x: hidden;
+    background: var(--rinch-color-surface); color: var(--rinch-color-text);
+    border: 1px solid var(--rinch-color-border); border-radius: var(--pw-radius-sm); box-shadow: var(--pw-shadow-2);
+}
+.tpm-row {
+    display: flex; align-items: center; gap: 6px; min-height: 32px; box-sizing: border-box; padding: 4px 8px;
+    border-radius: var(--pw-radius-xs, 3px); cursor: pointer; font-size: 14px;
+}
+.tpm-row:hover { background: var(--pw-hairline); }
+.tpm-row:focus { outline: none; background: var(--pw-hairline); box-shadow: var(--pw-focus-ring); }
+.tpm-tick { flex: 0 0 14px; font-family: var(--pw-font-ui); font-size: 13px; color: var(--rinch-color-teal-6); }
+.tpm-name { flex: 1; min-width: 0; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tpm-line { height: 1px; margin: 4px 2px; background: var(--pw-hairline); }
+.tpm-edit, .tpm-none { font-family: var(--pw-font-ui); font-size: var(--pw-text-sm); }
+.tpm-edit { padding-left: 28px; }
+.tpm-none { padding: 8px 8px 6px; line-height: 1.45; color: var(--rinch-color-dimmed); }
+
 .spell-menu-item:hover {
     background: var(--pw-color-deep);
 }
@@ -787,6 +808,7 @@ pub const EDITOR_CSS: &str = r#"
     .toolbar {
         padding: 6px 12px;
     }
+    .tpm-row { min-height: 42px; }
 }
 "#;
 
@@ -880,6 +902,9 @@ fn type_on(handle: &EditorHandle, bar: Signal<Option<NodeHandle>>) {
 /// A press takes the click and never the keyboard: `data-nofocus` on the toolbar covers every
 /// button in it, and [`type_on`] the text that did not have the keyboard.
 ///
+/// `presets` is the text presets' button, whose list is drawn outside the toolbar
+/// (`book::preset_menu`); `in_preset` is kept to what the selected text is in.
+///
 /// A plain function (not `#[component]`) so it can take the non-`Copy` `EditorHandle`
 /// and the `on_edit` closure directly.
 ///
@@ -900,6 +925,8 @@ pub fn editor_toolbar(
     handle: EditorHandle,
     book_id: String,
     on_edit: impl Fn() + 'static + Copy,
+    in_preset: Signal<plotweb_text::edit::Current>,
+    presets: NodeHandle,
 ) -> NodeHandle {
     // Active-state signals for formatting buttons (toolbar "on" highlight).
     let s_bold: Signal<bool> = Signal::new(false);
@@ -946,6 +973,7 @@ pub fn editor_toolbar(
             s_align_center.set_if_changed(align == "center");
             s_align_right.set_if_changed(align == "right");
             s_align_justify.set_if_changed(align == "justify");
+            in_preset.set_if_changed(plotweb_text::edit::current(&h.state()));
         })
     };
 
@@ -1035,6 +1063,7 @@ pub fn editor_toolbar(
             {fmt_button(__scope, TablerIcon::Underline, "Underline", "Ctrl+U", cmd_click!("toggleUnderline"), s_underline)}
             {fmt_button(__scope, TablerIcon::Strikethrough, "Strikethrough", "", cmd_click!("toggleStrike"), s_strike)}
             {fmt_button(__scope, TablerIcon::Code, "Code", "", cmd_click!("toggleCode"), s_code)}
+            {presets}
 
             {separator(__scope)}
 

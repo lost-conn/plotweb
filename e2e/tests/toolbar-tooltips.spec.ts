@@ -14,6 +14,7 @@ const BUTTONS: Array<[string, string]> = [
   ["Underline", "Ctrl+U"],
   ["Strikethrough", ""],
   ["Code", ""],
+  ["Text preset", ""],
   ["Heading 1", ""],
   ["Heading 2", ""],
   ["Heading 3", ""],
