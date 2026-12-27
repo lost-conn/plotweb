@@ -14,7 +14,7 @@ use crate::store::AppStore;
 use super::super::sigils::{self, EdgeKind, Offer, Sigil};
 use super::super::time_entry;
 use super::super::stage;
-use super::super::bars;
+use super::super::{bars, preset_menu};
 use super::super::state::{BookState, PaneState};
 use super::super::BookPane;
 
@@ -1036,7 +1036,10 @@ where
         }
     };
     let header = bars::slot(__scope, state, store, pane, Bar::Header, || "", header);
-    let toolbar = editor_utils::editor_toolbar(__scope, note_handle.get(), book_id.clone(), schedule_note_save);
+    let presets = preset_menu::render_button(__scope, store, pane);
+    let toolbar = editor_utils::editor_toolbar(
+        __scope, note_handle.get(), book_id.clone(), schedule_note_save, pane.tools.preset_menu.current, presets,
+    );
     let toolbar_style = move || super::super::surface::toolbar_style(pane.id);
     let toolbar = bars::slot(__scope, state, store, pane, Bar::Toolbar, toolbar_style, toolbar);
     // Said whatever is collapsed: that the text is not saved.
@@ -1050,6 +1053,7 @@ where
             class: "note-editor-pane",
             data-pane: {pane.id.to_string()},
 
+            {preset_menu::render(__scope, state, store, pane, true, schedule_note_save)}
             {header}
             if alarm() {
                 div { class: "bar-alarm", role: "status", {move || status_text()} }

@@ -54,6 +54,7 @@ mod panes;
 #[cfg(feature = "perf-harness")]
 pub(crate) mod perf_panes;
 mod plain_list;
+mod preset_menu;
 mod quote_highlight;
 mod recount;
 mod scene_card;

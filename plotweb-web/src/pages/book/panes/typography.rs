@@ -56,7 +56,7 @@ fn set_slot(fs: &mut FontSettings, slot: &str, value: Option<String>) {
 /// (empty = all), capped at 50. Reads `font_catalog()`, so calling it inside a
 /// reactive `for`/`if` scrutinee makes that block refresh when the async catalog
 /// arrives or the query changes.
-fn filtered_fonts(category: &str, query: &str) -> Vec<fonts::FontInfo> {
+pub(super) fn filtered_fonts(category: &str, query: &str) -> Vec<fonts::FontInfo> {
     let q = query.to_lowercase();
     fonts::font_catalog()
         .get()
@@ -186,7 +186,12 @@ fn font_picker(
                 placeholder: placeholder,
                 value: {move || query.get()},
                 oninput: move |v: String| { query.set(v); open_slot.set(slot_name); },
-                onclick: move || open_slot.set(slot_name),
+                onclick: move || {
+                    if let Some(pane) = state.own {
+                        pane.tools.presets.fonts_of.set(None);
+                    }
+                    open_slot.set(slot_name);
+                },
             }
             if open_slot.get() == slot_name {
                 div { class: "font-dropdown open",
@@ -199,18 +204,31 @@ fn font_picker(
                     for f in filtered_fonts(category, &query.get()) {
                         {font_option(__scope, f.family.clone(), f.category.clone(), apply)}
                     }
-                    if fonts::font_catalog().get().is_empty() {
-                        div { class: "font-loading",
-                            {|| if fonts::catalog_failed() {
-                                "The list of fonts could not be fetched. Check your connection and open the project again."
-                            } else {
-                                "Loading fonts..."
-                            }}
-                        }
-                    } else if filtered_fonts(category, &query.get()).is_empty() {
-                        div { class: "font-empty", {"No fonts found"} }
-                    }
+                    {catalog_line(__scope, category, move || query.get())}
                 }
+            }
+        }
+    }
+}
+
+/// What a dropdown says when it lists no font: not fetched, not yet, or none by that name.
+pub(super) fn catalog_line(
+    __scope: &mut RenderScope,
+    category: &'static str,
+    query: impl Fn() -> String + Copy + 'static,
+) -> NodeHandle {
+    rsx! {
+        Fragment {
+            if fonts::font_catalog().get().is_empty() {
+                div { class: "font-loading",
+                    {|| if fonts::catalog_failed() {
+                        "The list of fonts could not be fetched. Check your connection and open the project again."
+                    } else {
+                        "Loading fonts..."
+                    }}
+                }
+            } else if filtered_fonts(category, &query()).is_empty() {
+                div { class: "font-empty", {"No fonts found"} }
             }
         }
     }
@@ -219,7 +237,7 @@ fn font_picker(
 /// One font option row inside a picker dropdown. Takes owned strings so each
 /// consumer (the `data-font-value` attr effect, the click handler, the label
 /// text) gets its own copy without fighting rsx's move-capture.
-fn font_option(
+pub(super) fn font_option(
     __scope: &mut RenderScope,
     family: String,
     category: String,
@@ -400,6 +418,7 @@ pub(in crate::pages::book) fn render(
                         }
                     }
                 }
+                {super::text_presets::render(__scope, state, store, pane)}
             }
         }
     }

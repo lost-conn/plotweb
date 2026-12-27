@@ -240,8 +240,10 @@ fn load_text_font(family: &str) {
     head.append_child(&link).ok();
 }
 
-/// Watches an editor for the presets its text names: a document put in it, and what others
-/// write into it. (Nothing typed here names one.)
+/// Watches an editor for the presets its text names: a document put in it, what others write
+/// into it, and a paste of PlotWeb's own text, which keeps its presets
+/// ([`plotweb_text::edit::paste`]). One the author chooses is said by the list it is chosen
+/// from.
 struct TextPresets;
 
 impl rinch_editor_core::Plugin for TextPresets {
@@ -266,6 +268,16 @@ impl rinch_editor_core::Plugin for TextPresets {
             text_names(plotweb_text::presets(new_doc));
         }
         None
+    }
+
+    fn handle_paste(
+        &self,
+        state: &rinch_editor_core::EditorState,
+        paste: &rinch_editor_core::PasteContent,
+    ) -> Option<rinch_editor_core::Transaction> {
+        let (tr, named) = plotweb_text::edit::paste(state, paste)?;
+        text_names(named);
+        Some(tr)
     }
 }
 

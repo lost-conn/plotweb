@@ -13,7 +13,7 @@ use crate::rinch_backend::{Editor, ScrollAlign};
 use super::super::passages::{self, Passage};
 use super::super::quote_highlight;
 use super::super::sigils;
-use super::super::{bars, scene_card};
+use super::super::{bars, preset_menu, scene_card};
 use super::super::state::{BookState, PaneState, SpellMenu};
 use super::super::BookPane;
 use crate::chrome_settings::Bar;
@@ -332,7 +332,10 @@ where
         }
     };
     let header = bars::slot(__scope, state, store, pane, Bar::Header, || "", header);
-    let toolbar = editor_utils::editor_toolbar(__scope, chapter_handle.get(), book_id.clone(), schedule_chapter_autosave);
+    let presets = preset_menu::render_button(__scope, store, pane);
+    let toolbar = editor_utils::editor_toolbar(
+        __scope, chapter_handle.get(), book_id.clone(), schedule_chapter_autosave, pane.tools.preset_menu.current, presets,
+    );
     let toolbar = rsx! {
         div { class: "toolbar-row",
             {toolbar}
@@ -350,6 +353,8 @@ where
             class: "editor-layout",
             style: {move || if matches!(active_pane.get(), BookPane::Editor(_)) { "" } else { "display:none;" }},
             data-pane: {pane.id.to_string()},
+
+            {preset_menu::render(__scope, state, store, pane, false, schedule_chapter_autosave)}
 
             // ── Spellcheck suggestions ───────────────────────────
             // Drawn here (first child, `position: fixed`) rather than beside the

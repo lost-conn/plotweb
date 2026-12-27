@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod binder_model;
+pub mod preset_model;
 pub mod scene_card_model;
 pub mod scenes_model;
 pub mod panes_model;

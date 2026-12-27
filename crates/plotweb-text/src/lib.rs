@@ -6,9 +6,11 @@
 //! text that has the mark: its editor would open nothing, and a session it is open in stops
 //! syncing without a word.
 //!
-//! **Nothing here makes a mark.** It is kept and shown; HTML that has it (a paste, an
-//! imported file) is read as plain text. An author can be given a way to make one only once
-//! every server and client in use reads it.
+//! **HTML makes no mark**, whoever reads it: a paste from another program, an imported file, a
+//! text from before the store. The one exception is a paste of PlotWeb's own text into an
+//! editor ([`edit::paste`]); the other way to make one is the author's ([`edit::put`]).
+
+pub mod edit;
 
 use std::collections::BTreeSet;
 
@@ -23,7 +25,7 @@ pub fn schema() -> Schema {
     let preset = MarkSpec::builder(MARK)
         .attr(ATTR, AttrSpec::optional(""))
         .excludes(MARK)
-        .span(MarkSpan { write: |attrs| Some(vec![("class", class(attrs.get_str(ATTR)?)?)]), read: |_| None })
+        .span(MarkSpan { write: |attrs| Some(vec![("class", class(attrs.get_str(ATTR)?)?)]), read: edit::read })
         .build();
     Schema::starter_kit_builder().mark(MARK, preset).build()
 }
@@ -91,7 +93,8 @@ mod tests {
         }
     }
 
-    /// A paste makes no mark, neither from our own spans nor from another program's.
+    /// Read as every import and older text is: neither our own spans nor another program's
+    /// make one.
     #[test]
     fn html_makes_no_mark() {
         let s = schema();

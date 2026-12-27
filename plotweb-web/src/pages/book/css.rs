@@ -106,6 +106,36 @@ pub(super) const TYPOGRAPHY_CSS: &str = r#"
     text-align: center;
 }
 
+/* The project's text presets (`panes::text_presets`). */
+.tp-section { border-top: 1px solid var(--rinch-color-border); margin-top: 24px; max-width: 640px; outline: none; }
+.tp-help { margin: 0 0 14px; font-size: 13px; line-height: 1.5; color: var(--rinch-color-dimmed); }
+.tp-list { list-style: none; margin: 0; padding: 0; }
+.tp-row { padding: 12px 0; border-top: 1px solid var(--pw-hairline); }
+.tp-line { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.tp-input {
+    flex: 1; min-width: 0; height: 32px; box-sizing: border-box; padding: 0 10px; font-size: 13px;
+    border: 1px solid var(--rinch-color-border); border-radius: var(--rinch-radius-sm);
+    background: var(--rinch-color-surface); color: var(--rinch-color-text); outline: none;
+}
+.tp-input:focus { border-color: var(--rinch-color-teal-6); }
+.tp-name { font-weight: 600; }
+.tp-font { flex: 1; min-width: 0; }
+.tp-line .tp-size { width: 108px; flex: none; }
+.tp-btn {
+    flex: none; display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0;
+    border: 1px solid var(--rinch-color-border); border-radius: var(--rinch-radius-sm);
+    background: transparent; color: inherit; font-size: 13px; line-height: 1; cursor: pointer;
+}
+.tp-btn:focus-visible { outline: none; box-shadow: var(--pw-focus-ring); }
+.tp-btn:disabled { opacity: .35; cursor: default; }
+.tp-btn.danger { color: var(--rinch-color-red-6); }
+.tp-sample { font-size: 16px; line-height: 1.35; padding: 2px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tp-add { display: flex; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid var(--pw-hairline); }
+.tp-deleted { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 10px 0; border-top: 1px solid var(--pw-hairline); font-size: 13px; }
+.tp-undo { padding: 0; border: 0; background: none; color: var(--rinch-color-teal-6); font: inherit; font-weight: 600; cursor: pointer; }
+.tp-undo:focus-visible { outline: none; border-radius: 3px; box-shadow: var(--pw-focus-ring); }
+.tp-error { margin-top: 8px; font-size: 13px; color: var(--rinch-color-orange-7); }
+
 .pw-typo-select {
     width: 100%;
     box-sizing: border-box;

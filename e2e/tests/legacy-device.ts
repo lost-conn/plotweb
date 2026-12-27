@@ -126,8 +126,8 @@ export async function newerParagraph(page: Page, bookId: string, chapterId: stri
 }
 
 /**
- * Unsent text at the end of a chapter's first paragraph in a text preset ("" for none). Not
- * legacy work: nothing in the UI makes one yet.
+ * Unsent text at the end of a chapter's first paragraph in a text preset ("" for none),
+ * without the UI: for a chapter that is not open, or a preset the project does not list.
  */
 export async function presetText(page: Page, bookId: string, chapterId: string, text: string, preset: string) {
   await edit(page, bookId, `chapter:${chapterId}`, ["marked", text, preset]);

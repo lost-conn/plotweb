@@ -1545,14 +1545,14 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
 fn rescue_notice(dropped: &[String]) -> Option<String> {
     let first = dropped.first()?;
     if dropped.len() == 1 && first == STRUCTURE_SET_ASIDE {
-        return Some(format!("Some changes to this project's chapters or notes could not be synced and were left out: {first}."));
+        return Some(format!("Some changes to this project could not be synced and were left out: {first}."));
     }
     let more = match dropped.len() {
         1 => String::new(),
         n => format!(" (and {} more)", n - 1),
     };
     Some(format!(
-        "Some changes to this project's chapters or notes could not be synced and were left out: \
+        "Some changes to this project could not be synced and were left out: \
          {first}{more}. Everything else was kept, and this device keeps a copy of how it was."
     ))
 }
@@ -1735,6 +1735,8 @@ fn rescue_from(
     // may name a status this device added.
     dropped.extend(crate::scene_card_model::carry_statuses(base_project, ours, &mut fresh));
     dropped.extend(crate::scene_card_model::carry_cards(base_project, ours, &mut fresh, refused));
+    // The text presets: per preset and field.
+    dropped.extend(crate::preset_model::carry(base_project, ours, &mut fresh));
     // Word goals and what was counted toward them: nothing to list, since an entry is one
     // copy of the app's own, and a goal changed on both sides is the server's.
     if let Err(e) = plotweb_crdt::project::goal::carry(base_project, ours, &mut fresh) {
@@ -2069,6 +2071,7 @@ pub(crate) fn open_page(book_id: &str, store: AppStore) -> u64 {
         store.current_book.set(None);
         store.binder.set(None);
         store.text_presets.set(Default::default());
+        store.preset_list.set(Vec::new());
         store.spelling.set(Default::default());
         store.opened.set(None);
         store.no_storage.set(false);
@@ -2105,6 +2108,7 @@ pub(crate) fn forget_account(store: AppStore) {
         store.current_book.set(None);
         store.binder.set(None);
         store.text_presets.set(Default::default());
+        store.preset_list.set(Vec::new());
         store.spelling.set(Default::default());
         store.opened.set(None);
         store.no_storage.set(false);
@@ -3057,6 +3061,7 @@ pub fn project(store: AppStore) {
         }
         if store.text_presets.with(|p| !p.is_empty()) {
             store.text_presets.set(Default::default());
+            store.preset_list.set(Vec::new());
         }
         if store.spelling.with(|s| *s != Default::default()) {
             store.spelling.set(Default::default());
@@ -3133,7 +3138,11 @@ fn project_tree(store: AppStore) -> bool {
             let bid = state.book_id.clone();
             crate::local_store::spawn(async move { all_sections_once(&bid, store) });
         }
-        let presets = plotweb_crdt::project::presets::looks(project);
+        let listed = plotweb_crdt::project::presets::list(project);
+        let presets = listed.iter().map(|p| (p.id.clone(), p.look.clone())).collect();
+        if store.preset_list.with(|l| *l != listed) {
+            store.preset_list.set(listed);
+        }
         if store.text_presets.with(|p| *p != presets) {
             store.text_presets.set(presets);
         }
@@ -4978,27 +4987,45 @@ mod tests {
         assert!(!spellcheck::on(&got, &root));
     }
 
-    /// The project's text presets, which nothing in this build edits, are the server's after a
-    /// 409: one made or changed there meanwhile stays, and none is dropped.
+    /// What this device did to the text presets survives a 409, three-way; a clash keeps the
+    /// server's and is said. The other two ways back in (the changes a closing page kept, and
+    /// another tab's copy) go through the same rescue.
     #[test]
-    fn a_409_leaves_the_text_presets_as_the_server_has_them() {
-        use plotweb_common::text_preset::{Look, Preset};
+    fn a_409_carries_the_text_presets_edited_here() {
+        use plotweb_common::text_preset::{Look, list::Change};
         use plotweb_crdt::project::{native, presets};
-        let preset = |id: &str, font: &str| Preset {
-            id: id.into(),
-            name: id.into(),
-            look: Look { font: Some(font.into()), size: None },
-            order: 0,
+        let font = |name: &str| Change::Font(Some(name.into()));
+        let listed = |p: &Project| -> Vec<(String, String, Option<String>)> {
+            presets::list(p).into_iter().map(|p| (p.id, p.name, p.look.font)).collect()
         };
+        let row = |id: &str, name: &str, font: Option<&str>| (id.to_string(), name.to_string(), font.map(str::to_string));
         let mut server = sample_project();
-        server.change(|p| presets::set(p, &preset("letter", "Lora"))).unwrap();
+        for id in ["letter", "log", "sign"] {
+            server.change(|p| presets::add(p, id, id, Look::default())).unwrap();
+        }
         let mut ours = Project::load(&server.save()).unwrap();
         native::apply(&mut ours, |p| native::add_chapter(p, "c-new", "New")).unwrap();
-        server.change(|p| presets::set(p, &preset("letter", "Karla"))).unwrap();
-        server.change(|p| presets::set(p, &preset("log", "Arvo"))).unwrap();
-        let want = presets::list(&server);
-        let got = rescue(&ours, server, &["c-new".to_string()].into()).unwrap_or_else(|e| panic!("{e}")).project;
-        assert_eq!(presets::list(&got), want);
+        ours.change(|p| presets::change(p, "letter", font("Lora"))).unwrap();
+        ours.change(|p| presets::change(p, "log", font("Lora"))).unwrap();
+        ours.change(|p| presets::remove(p, "sign")).unwrap();
+        ours.change(|p| presets::add(p, "mine", "Mine", Look::default())).unwrap();
+        server.change(|p| presets::change(p, "letter", Change::Name("Letters".into()))).unwrap();
+        server.change(|p| presets::change(p, "log", font("Karla"))).unwrap();
+        server.change(|p| presets::add(p, "theirs", "Theirs", Look::default())).unwrap();
+        let want = [
+            row("letter", "Letters", Some("Lora")), row("log", "log", Some("Karla")),
+            row("mine", "Mine", None), row("theirs", "Theirs", None),
+        ];
+        let (mut got, dropped) = rescue_onto(&ours, server, &["c-new".to_string()].into()).unwrap();
+        assert_eq!(listed(&got), want);
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        assert_eq!(
+            dropped[1],
+            "the font of the text preset \"log\" (it was changed on the server too; the server's is kept)"
+        );
+        // Again over its own result: only the clash is said again, nothing moves.
+        let (again, _) = rescue_onto(&ours, Project::load(&got.save()).unwrap(), &Default::default()).unwrap();
+        assert_eq!(listed(&again), want);
     }
 
     /// Natively a replacement's publish (and its keep, which asks the open book for the
