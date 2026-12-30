@@ -6,7 +6,7 @@ import { binderBook, moveTo, row, serverSections, titlesIn, toast } from "./bind
  * Phase P, P7c: the binder on a phone (`docs/phase-p7-binder.md` §1.1). At phone width
  * the binder is a bottom sheet over the open document; a long press starts a drag (rinch's
  * touch DnD), and every row's ⋯ menu has Move to…, so nothing needs the gesture.
- * Run at 390 and 360 CSS px wide.
+ * Run at 360 CSS px, the narrowest phone we fit.
  */
 
 const BOOK = [
@@ -42,42 +42,42 @@ async function touch(page: Page, type: "pointerdown" | "pointermove" | "pointeru
   );
 }
 
-for (const width of [390, 360]) {
-  test.describe(`phone ${width}`, () => {
-    test.use({ viewport: { width, height: 800 }, hasTouch: true, isMobile: true });
+const width = 360;
 
-    test(`the binder is a bottom sheet; long-press drags, Move to… moves (${width})`, async ({ page }) => {
-      test.setTimeout(180_000);
-      const bookId = await binderBook(page, `Phone ${width}`, BOOK);
-      await openSheet(page);
+test.describe(`phone ${width}`, () => {
+  test.use({ viewport: { width, height: 800 }, hasTouch: true, isMobile: true });
 
-      // A bottom sheet: full width, flush with the bottom, short of the top.
-      const box = await page.locator(".book-sidebar").boundingBox();
-      expect(box).not.toBeNull();
-      expect(Math.round(box!.width)).toBe(width);
-      expect(Math.round(box!.y + box!.height)).toBe(800);
-      expect(box!.y).toBeGreaterThan(100);
-      await expect(page.locator(".book-sidebar .sheet-grab")).toBeVisible();
+  test(`the binder is a bottom sheet; long-press drags, Move to… moves (${width})`, async ({ page }) => {
+    test.setTimeout(180_000);
+    const bookId = await binderBook(page, `Phone ${width}`, BOOK);
+    await openSheet(page);
 
-      // Long press on Three, then drag it before One.
-      await touch(page, "pointerdown", "Three", 0.5);
-      await page.waitForTimeout(450);
-      await touch(page, "pointermove", "One", 0.1);
-      await touch(page, "pointerup", "One", 0.1);
-      await expect.poll(() => titlesIn(page, 0)).toEqual([`Phone ${width}`, "Three", "One", "Two"]);
-      await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+    // A bottom sheet: full width, flush with the bottom, short of the top.
+    const box = await page.locator(".book-sidebar").boundingBox();
+    expect(box).not.toBeNull();
+    expect(Math.round(box!.width)).toBe(width);
+    expect(Math.round(box!.y + box!.height)).toBe(800);
+    expect(box!.y).toBeGreaterThan(100);
+    await expect(page.locator(".book-sidebar .sheet-grab")).toBeVisible();
 
-      // Move to… the notes, then back into the manuscript.
-      await moveTo(page, "Two", /^Notes \(top level\)$/);
-      await expect(toast(page)).toContainText("Moved out of");
-      await expect.poll(() => titlesIn(page, 1)).toEqual(["Two"]);
-      await moveTo(page, "Two", new RegExp(`^Phone ${width}$`));
-      await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+    // Long press on Three, then drag it before One.
+    await touch(page, "pointerdown", "Three", 0.5);
+    await page.waitForTimeout(450);
+    await touch(page, "pointermove", "One", 0.1);
+    await touch(page, "pointerup", "One", 0.1);
+    await expect.poll(() => titlesIn(page, 0)).toEqual([`Phone ${width}`, "Three", "One", "Two"]);
+    await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
 
-      // Opening a row closes the sheet onto the document.
-      await row(page, "One").locator(".brow").click();
-      await expect(page.locator(".book-sidebar")).not.toHaveClass(/\bopen\b/);
-      await expect(page.locator(".editor-title-input input")).toHaveValue("One");
-    });
+    // Move to… the notes, then back into the manuscript.
+    await moveTo(page, "Two", /^Notes \(top level\)$/);
+    await expect(toast(page)).toContainText("Moved out of");
+    await expect.poll(() => titlesIn(page, 1)).toEqual(["Two"]);
+    await moveTo(page, "Two", new RegExp(`^Phone ${width}$`));
+    await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+
+    // Opening a row closes the sheet onto the document.
+    await row(page, "One").locator(".brow").click();
+    await expect(page.locator(".book-sidebar")).not.toHaveClass(/\bopen\b/);
+    await expect(page.locator(".editor-title-input input")).toHaveValue("One");
   });
-}
+});

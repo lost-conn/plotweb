@@ -1,5 +1,5 @@
 import { test, expect, Browser, BrowserContext, Page } from "@playwright/test";
-import { addChapter, createBook, openChapter, registerNewUser, typeInEditor } from "./helpers";
+import { addChapter, createBook, openChapter, reachedServer, registerNewUser, typeInEditor } from "./helpers";
 
 /**
  * Who decides whether sync runs — with nobody asking for it.
@@ -59,7 +59,7 @@ test.describe("an ordinary book", () => {
     await addChapter(a.page, "Chapter One");
     await openChapter(a.page, "Chapter One");
     await typeInEditor(a.page, "Carried by sync alone. ");
-    await a.page.waitForTimeout(8000);
+    await reachedServer(a.page, bookId, "Chapter One", "Carried by sync alone.");
 
     expect(
       a.syncCalls.length,

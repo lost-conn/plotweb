@@ -29,14 +29,13 @@ E2E_REUSE_SERVER=1 npx playwright test
 ## What's covered
 
 - **auth.spec.ts** — login redirect when unauthenticated; register → logout →
-  log back in; wrong password; unknown user.
+  log back in; wrong password.
 - **app-shell.spec.ts** — the service worker (`plotweb-web/sw.js`) against small builds served by
   `site.ts`: a deploy, one that is broken or half there, a foreign page, a tab open over a deploy, no
   room, moving over from the worker before (`fixtures/sw-v1.js`), and the real build's file list.
 - **offline-work.spec.ts** — the real app from its own host, taken away altogether: a day's work,
   another device's meanwhile, and what is said of the things that need the server.
-- **books-chapters.spec.ts** — create a book; add a chapter, write content, and
-  confirm it survives a full reload; **the lost-edits regression** (leaving the
+- **books-chapters.spec.ts** — create a book; **the lost-edits regression** (leaving the
   editor within the autosave debounce must still save); cross-user book access
   (IDOR) is blocked.
 
@@ -78,6 +77,12 @@ to allow for in a spec:
 - **The sidebar is the binder.** `helpers.ts` has its rows (`chapterRow`, `noteRow`,
   `chapterTitles`, `noteTitles`) and gestures (`dragChapter`, `renameChapter`,
   `deleteChapter`, `openNote`, `openTimeline`); on a phone they bring the sheet up first.
+- **Wait for the thing, not for a time.** Before a reload or a second device, wait until the
+  server has the words: `reachedServer`, `serverChapterTitles`, `unsentLabels`. A fixed
+  `waitForTimeout` of seconds is only for showing that something does *not* happen.
+- **Watch what can happen.** The client has no REST write of a text, so a spec watching for
+  one passes whatever the app does. "Nothing was written" is `watchPushes`, with an edit made
+  first to show that the watch hears one.
 - **A device with sync off** has to say so with `plotweb_sync="0"`.
 
 The script also puts `PLOTWEB_CRDT_DIR` inside the throwaway state dir, so canonical

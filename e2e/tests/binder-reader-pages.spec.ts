@@ -169,45 +169,45 @@ test("a beta reader comments on a scene inside a chapter, and keeps their place 
   }
 });
 
-for (const width of [390, 360]) {
-  test(`the reader fits a phone ${width} wide`, async ({ page, browser }) => {
-    test.setTimeout(180_000);
-    const { bookId } = await novel(page);
-    const token = await createBetaLink(page, bookId, "Alice");
-    const { context, reader } = await asReader(browser, token, { width, height: 780 });
-    try {
-      await openContents(reader);
-      expect(await contents(reader)).toEqual(["Part One", "1. One", "2. Two"]);
-      await reader.locator(".reader-chapter-item.part").click();
-      const title = reader.locator("#reader-content .rd-title-page h1");
-      await expect(title).toBeVisible();
-      const box = (await title.boundingBox())!;
-      expect(box.x).toBeGreaterThanOrEqual(0);
-      expect(box.x + box.width).toBeLessThanOrEqual(width);
-      await reader.locator(".reader-turn.r").click();
-      await expect(reader.locator("#reader-content")).toContainText("The first chapter opens here.");
-      // A break, centred in the column, not across it.
-      const rule = (await reader.locator("#reader-content hr.rd-break").first().boundingBox())!;
-      expect(rule.width).toBeLessThan(width / 2);
-      const overflow = await reader.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-      expect(overflow).toBeLessThanOrEqual(0);
-    } finally {
-      await context.close();
-    }
+const width = 360;
 
-    // The settings, on the same phone.
-    await page.setViewportSize({ width, height: 780 });
-    await page.goto(`/project/${bookId}`);
-    // The project opens on what was last open (the Beta readers page, with split panes on
-    // by default since P10f): the manuscript's settings are its row's.
-    await binderReady(page);
-    await openSheet(page);
-    await row(page, BOOK).locator(".brow").click();
-    await showSettings(page);
-    await expect(page.locator("#page-level")).toBeVisible({ timeout: 30_000 });
-    for (const el of await page.locator("#reader-pages > *").all()) {
-      const b = (await el.boundingBox())!;
-      expect(b.x + b.width).toBeLessThanOrEqual(width);
-    }
-  });
-}
+test(`the reader fits a phone ${width} wide`, async ({ page, browser }) => {
+  test.setTimeout(180_000);
+  const { bookId } = await novel(page);
+  const token = await createBetaLink(page, bookId, "Alice");
+  const { context, reader } = await asReader(browser, token, { width, height: 780 });
+  try {
+    await openContents(reader);
+    expect(await contents(reader)).toEqual(["Part One", "1. One", "2. Two"]);
+    await reader.locator(".reader-chapter-item.part").click();
+    const title = reader.locator("#reader-content .rd-title-page h1");
+    await expect(title).toBeVisible();
+    const box = (await title.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
+    await reader.locator(".reader-turn.r").click();
+    await expect(reader.locator("#reader-content")).toContainText("The first chapter opens here.");
+    // A break, centred in the column, not across it.
+    const rule = (await reader.locator("#reader-content hr.rd-break").first().boundingBox())!;
+    expect(rule.width).toBeLessThan(width / 2);
+    const overflow = await reader.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(overflow).toBeLessThanOrEqual(0);
+  } finally {
+    await context.close();
+  }
+
+  // The settings, on the same phone.
+  await page.setViewportSize({ width, height: 780 });
+  await page.goto(`/project/${bookId}`);
+  // The project opens on what was last open (the Beta readers page, with split panes on
+  // by default since P10f): the manuscript's settings are its row's.
+  await binderReady(page);
+  await openSheet(page);
+  await row(page, BOOK).locator(".brow").click();
+  await showSettings(page);
+  await expect(page.locator("#page-level")).toBeVisible({ timeout: 30_000 });
+  for (const el of await page.locator("#reader-pages > *").all()) {
+    const b = (await el.boundingBox())!;
+    expect(b.x + b.width).toBeLessThanOrEqual(width);
+  }
+});

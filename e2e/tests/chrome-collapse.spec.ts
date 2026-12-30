@@ -420,23 +420,6 @@ test("a selection dragged over a handle does not bring its bar up", async ({ pag
   await page.mouse.up();
 });
 
-test("what it looks like, in one column", async ({ page }) => {
-  test.skip(!process.env.SHOT_DIR, "pictures only");
-  await longScene(page);
-  await shot(page, "one-expanded");
-  await collapseAll(page);
-  await away(page);
-  await page.waitForTimeout(400);
-  await shot(page, "one-collapsed");
-  for (const which of ["sidebar", "header", "toolbar"] as const) {
-    await handle(page, which).hover();
-    await expect(bar(page, which)).toBeVisible();
-    await shot(page, `one-${which}-up`);
-    await away(page);
-    await expect(bar(page, which)).toBeHidden();
-  }
-});
-
 async function shot(page: Page, name: string) {
   if (process.env.SHOT_DIR) await page.screenshot({ path: `${process.env.SHOT_DIR}/${name}.png` });
 }
