@@ -5,7 +5,7 @@
 //! direction a human chose. Both directions are exercised, plus the dry run, because a
 //! tool that rewrites someone's prose should be provably inert until told otherwise.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

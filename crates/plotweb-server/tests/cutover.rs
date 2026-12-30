@@ -6,7 +6,7 @@
 //! part that decides whether cutover is survivable — that it degrades to git rather
 //! than to an error when the canonical copy isn't there.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

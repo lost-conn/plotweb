@@ -1,7 +1,7 @@
 //! A session is renewed as it is used (`src/session_renewal.rs`). Time passes here by moving
 //! the stored session back, never by waiting.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

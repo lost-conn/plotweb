@@ -1,6 +1,6 @@
 //! `/api/reports`: problems and ideas users send, and the inbox only named accounts read.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Resp, TestApp};

@@ -1,6 +1,6 @@
 //! The bundled dictionary assets and the per-user custom dictionary.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

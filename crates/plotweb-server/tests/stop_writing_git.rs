@@ -8,7 +8,7 @@
 //! rather than destroyed. If the backup cannot be taken the server stays in F5 mode
 //! (mirror running, git written) and says why.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

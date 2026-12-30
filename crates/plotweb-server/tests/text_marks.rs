@@ -2,7 +2,7 @@
 //! schema 7): kept and shown on every surface as the project's list says, never handed to a
 //! client that cannot open it, and never lost to one.
 
-mod common;
+use crate::common;
 
 use std::io::Read;
 

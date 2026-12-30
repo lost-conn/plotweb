@@ -12,7 +12,7 @@
 //! - authorization: another user's book, an unknown doc-id, and an anonymous caller
 //!   are all rejected, and a malformed message is a 400 that writes nothing.
 
-mod common;
+use crate::common;
 
 use automerge::sync::{Message as SyncMessage, State as SyncState, SyncDoc};
 use automerge::transaction::Transactable;

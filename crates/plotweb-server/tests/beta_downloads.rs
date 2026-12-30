@@ -2,7 +2,7 @@
 //! allows it on the link, and exactly what that link lets its reader read, made as the
 //! author's export makes it.
 
-mod common;
+use crate::common;
 
 use std::io::Read;
 

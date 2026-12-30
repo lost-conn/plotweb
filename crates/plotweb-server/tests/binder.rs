@@ -5,7 +5,7 @@
 //! client schema 4 (`BINDER_SCHEMA`, P7c; 3 before) and reads `Book::binder = true`.
 //! Also `GET /api/books/{id}/word-counts`.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{edit_project, paragraph_doc, write_body, TestApp, SCHEMA_2_CLIENT};

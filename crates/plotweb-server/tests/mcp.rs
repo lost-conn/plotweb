@@ -4,7 +4,7 @@
 //! streamable-HTTP transport requires, driven through the real router with a real
 //! personal access token — exactly what an MCP client sends.
 
-mod common;
+use crate::common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};

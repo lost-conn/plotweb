@@ -1,7 +1,7 @@
 //! Personal access tokens: management over the session, `whoami` over bearer
 //! auth, and the scope/ownership rules card B's MCP endpoint will lean on.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

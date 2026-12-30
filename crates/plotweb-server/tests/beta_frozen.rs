@@ -4,7 +4,7 @@
 //! live link reads the canonical store and a pinned link a frozen copy written when
 //! the pin was made; links pinned before F4 are converted from git once.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

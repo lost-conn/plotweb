@@ -795,6 +795,7 @@ trunk build                    # production build to plotweb-web/dist/
 cargo test                     # all workspace tests (incl. server HTTP integration tests)
 cargo test -p plotweb-import   # import crate tests only (markdown chapter detection)
 cargo test -p plotweb-server   # server integration tests (tests/*.rs drive the real Axum app)
+cargo test -p plotweb-server --test server mcp::   # one file of them (tests/mcp.rs)
 
 # Faster local links (optional, Linux): route host-target links through mold.
 # Writes .cargo/config.toml, which is GITIGNORED — see "Linking" below.
@@ -887,7 +888,9 @@ The server is a **lib + bin**: routing/state live in `crates/plotweb-server/src/
 (`api_router`, `build_state`, `test_router`); `main.rs` is a thin wrapper that adds
 env-based state and static-file serving. Integration tests in
 `crates/plotweb-server/tests/` build the app in-process via `tower::oneshot` over
-tempdir SQLite/rhypedb/git stores (see `tests/common/mod.rs`). E2E lives in `e2e/`
+tempdir SQLite/rhypedb/git stores (see `tests/common/mod.rs`). They link as **one binary**:
+a new file is declared in `tests/main.rs` (a test there fails if it is not), and only one that
+sets environment variables gets a `[[test]]` of its own. E2E lives in `e2e/`
 (see `e2e/README.md`); the `RHYPEDB_DATA_DIR` env var (default `data/rhypedb`)
 points the metadata store at a directory.
 

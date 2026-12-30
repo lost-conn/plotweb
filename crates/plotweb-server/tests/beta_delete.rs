@@ -2,7 +2,7 @@
 //! (`beta_delete`): the link is either whole or gone, the author is told it failed, and
 //! asking again finishes. Also what a link's name and username are refused for.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, salt_road};

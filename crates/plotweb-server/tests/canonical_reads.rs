@@ -7,7 +7,7 @@
 //! device's sync, or a direct canonical body write standing in for one), checks git
 //! has **not** caught up, and then reads through the API.
 
-mod common;
+use crate::common;
 
 use automerge::transaction::Transactable;
 use automerge::{AutoCommit, ObjId, ReadDoc, ROOT};

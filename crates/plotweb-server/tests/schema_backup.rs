@@ -1,7 +1,7 @@
 //! The copy `boot_state` takes before a build with another metadata schema opens the
 //! stores (`plotweb_server::schema_backup`).
 
-mod common;
+use crate::common;
 
 use common::TestApp;
 use plotweb_server::{backup, f6, schema_backup};

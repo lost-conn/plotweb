@@ -2,6 +2,8 @@
 name = "plotweb-server"
 version = "0.1.0"
 edition.workspace = true
+# Declared below: one binary for nearly all of `tests/`.
+autotests = false
 
 [dependencies]
 plotweb-common.workspace = true
@@ -68,3 +70,17 @@ yrs.workspace = true
 git2 = "0.20"
 # Export parity tests unzip DOCX/EPUB output (the same line plotweb-export tests with).
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# `tests/main.rs` holds every other file of `tests/` as a module.
+[[test]]
+name = "server"
+path = "tests/main.rs"
+
+# These set environment variables, so each needs a process of its own.
+[[test]]
+name = "projects_boot"
+path = "tests/projects_boot.rs"
+
+[[test]]
+name = "switches_boot"
+path = "tests/switches_boot.rs"

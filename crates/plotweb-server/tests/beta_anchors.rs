@@ -2,7 +2,7 @@
 //! the reader is told a place in the text they are sent, the author the anchor, and neither
 //! anybody else's.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, paragraph_doc, salt_road, write_body};
