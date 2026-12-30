@@ -6,7 +6,7 @@
 //! not been cut over (where git is still the source of truth), and that it waits rather
 //! than committing on every keystroke's worth of sync traffic.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

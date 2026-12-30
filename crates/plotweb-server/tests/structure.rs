@@ -5,7 +5,7 @@
 //! changes it records the change *into* the canonical document rather than beside it,
 //! and that doing so leaves a device holding that document still able to converge.
 
-mod common;
+use crate::common;
 
 use automerge::{sync::State as SyncState, sync::SyncDoc, AutoCommit};
 use axum::http::StatusCode;

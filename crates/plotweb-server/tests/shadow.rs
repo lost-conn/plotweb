@@ -6,7 +6,7 @@
 //! below therefore care most about the case where those two legitimately drift apart:
 //! a device moves the CRDT through sync while git keeps the older text.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

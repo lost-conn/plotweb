@@ -2,7 +2,7 @@
 //! (`plotweb_server::beta_limits`): every state of the limit, through every route a reader
 //! has.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, edit_project, node, paragraph_doc, salt_road, write_body};

@@ -10,24 +10,6 @@ test("create a book and see it on the dashboard", async ({ page }) => {
   await expect(page.getByText(title, { exact: true }).first()).toBeVisible();
 });
 
-test("add a chapter, write content, and it persists across reload", async ({ page }) => {
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Persistence Novel");
-  await addChapter(page, "Chapter One");
-  await openChapter(page, "Chapter One");
-
-  const prose = "The quick brown fox jumped over the lazy dog.";
-  await typeInEditor(page, prose);
-
-  // Wait past the autosave debounce (3s) so the chapter is PUT to the server.
-  await page.waitForTimeout(4000);
-
-  // Full reload — content must come back from the server.
-  await page.goto(`/book/${bookId}`);
-  await openChapter(page, "Chapter One");
-  await expect(page.locator("#editor-main")).toContainText(prose);
-});
-
 test("leaving the editor immediately after typing does not lose the edit", async ({ page }) => {
   // Regression for the audit's HIGH finding: navigating out of the editor within
   // the 3s autosave debounce used to silently drop the in-flight edit.

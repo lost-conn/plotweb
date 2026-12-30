@@ -6,7 +6,7 @@
 //! reading surface that names a manuscript reads only that one; one that names none
 //! reads the primary, as before; an unknown or trashed one is a 404, never the primary.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, edit_project, paragraph_doc, salt_road, write_body};

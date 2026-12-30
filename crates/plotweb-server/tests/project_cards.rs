@@ -6,7 +6,7 @@
 //! as one manuscript whose count is exactly the dashboard's count today (P5's
 //! included-only count), whether it is served from `book:` or from its project.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{SCHEMA_2_CLIENT, TestApp, edit_project, paragraph_doc, write_body};

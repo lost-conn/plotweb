@@ -11,7 +11,7 @@
 //! `book:` is served or written; a book flagged again has `book:`'s edits caught up
 //! into the same project (never re-seeded).
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

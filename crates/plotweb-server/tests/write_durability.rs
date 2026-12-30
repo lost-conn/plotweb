@@ -15,7 +15,7 @@
 //! an older client sends, the field no longer exists, and the outcome must not depend
 //! on it.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

@@ -4,7 +4,7 @@
 //! Every refused push answers `409 {"error":"invalid_project_write"}` and leaves the
 //! stored project byte-for-byte as it was.
 
-mod common;
+use crate::common;
 
 use automerge::sync::{Message as SyncMessage, State as SyncState, SyncDoc};
 use automerge::transaction::Transactable;

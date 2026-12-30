@@ -6,7 +6,7 @@
 //! body is neither read, written, listed, archived nor deleted through the attacker's
 //! book — and that the boot backfill settles data written before the index existed.
 
-mod common;
+use crate::common;
 
 use automerge::transaction::Transactable;
 use automerge::{AutoCommit, ReadDoc, ROOT};

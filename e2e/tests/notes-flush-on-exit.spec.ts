@@ -1,14 +1,18 @@
 import { test, expect, Page } from "@playwright/test";
 import {
   addChapter,
-  createBook,
   chapterRow,
+  createBook,
   createNote,
   expectNoRestWrite,
   openNote,
   openTimeline,
+  reachedServer,
   registerNewUser,
   serverNotes,
+  serverText,
+  unsentLabels,
+  watchPushes,
 } from "./helpers";
 import { onePane } from "./panes-helpers";
 
@@ -221,26 +225,35 @@ test("a tools-strip pane saves the note it is leaving", async ({ page }) => {
 
 test("a note merely opened and left is never written", async ({ page }) => {
   // The other half of the rule, and the one that cost a paragraph in production: the
-  // flush must not turn every walk-past into a save. No edit, no write — see
-  // `no-save-without-edit.spec.ts` for the chapter side of the same guard.
+  // flush must not turn every walk-past into a save. No edit, no write: see
+  // `no-save-without-edit.spec.ts` for the chapter side, and for what is watched.
   await registerNewUser(page);
-  await createBook(page, "Looked At Only");
-  await addChapter(page, "Somewhere Else");
+  const pushes = watchPushes(page);
+  const bookId = await createBook(page, "Looked At Only");
   await createNote(page, "The siege");
   await createNote(page, "Vess");
 
   await openNote(page, "The siege");
+  await typeInNote(page, "The walls held.");
+  await openNote(page, "Vess");
+  await reachedServer(page, bookId, "The siege", "The walls held.", "notes");
+  await expect.poll(() => unsentLabels(page), { timeout: 20_000 }).toEqual([]);
+  expect(pushes.length, "an edit is a push this test can see").toBeGreaterThan(0);
+  const before = await serverText(page, bookId, "The siege", "notes");
+
+  // From here on, any push is a write nobody asked for.
+  pushes.length = 0;
+  await openNote(page, "The siege");
   await page.waitForTimeout(1500);
-
-  // From here on, any PUT to a note is a write nobody asked for.
-  const writes = watchNoteWrites(page);
-
   await openNote(page, "Vess");
   await page.waitForTimeout(1500);
   await page.locator("#tool-typography").click();
-  await page.waitForTimeout(1500);
+  expect(await unsentLabels(page), "nothing is waiting to be sent").toEqual([]);
+  await page.waitForTimeout(3000);
 
-  expect(writes, `no note should be written when nothing was edited: ${writes}`).toEqual([]);
+  expect(pushes, `no note should be written when nothing was edited: ${pushes}`).toEqual([]);
+  expect(await unsentLabels(page), "nothing is waiting to be sent").toEqual([]);
+  expect(await serverText(page, bookId, "The siege", "notes")).toBe(before);
 });
 
 test("opening another note from its row saves the one being left", async ({ page }) => {

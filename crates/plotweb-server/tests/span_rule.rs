@@ -5,7 +5,7 @@
 //! never chose one, set and read back by PUT/GET, `null` resets it, and it lands in
 //! the canonical `book:` structure once cut over.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

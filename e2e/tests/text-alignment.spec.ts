@@ -3,6 +3,7 @@ import {
   addChapter,
   createBook,
   openChapter,
+  reachedServer,
   registerNewUser,
   returnChrome,
   typeInEditor,
@@ -105,9 +106,8 @@ test("centering a paragraph holds in the editor, across a reload, and in the rea
   expect(await isActive(page, "right")).toBe(false);
   expect(await isActive(page, "justify")).toBe(false);
 
-  // Past the 3s autosave debounce, so the alignment is PUT to the server rather
-  // than living only in this tab.
-  await page.waitForTimeout(4000);
+  // The alignment is on the server, rather than living only in this tab.
+  await reachedServer(page, bookId, "Chapter One", "center");
 
   await page.reload();
   await openChapter(page, "Chapter One");

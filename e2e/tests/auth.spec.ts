@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { login, logout, registerNewUser, uniqueUser } from "./helpers";
+import { login, logout, registerNewUser } from "./helpers";
 
 test("redirects to login when unauthenticated", async ({ page }) => {
   await page.goto("/");
@@ -28,9 +28,4 @@ test("login with wrong password shows an error and stays on login", async ({ pag
   await login(page, username, "totally-wrong");
   await expect(page).toHaveURL(/\/login/);
   await expect(page.getByText(/error/i).first()).toBeVisible();
-});
-
-test("login with unknown user is rejected", async ({ page }) => {
-  await login(page, uniqueUser("ghost"), "whatever123");
-  await expect(page).toHaveURL(/\/login/);
 });

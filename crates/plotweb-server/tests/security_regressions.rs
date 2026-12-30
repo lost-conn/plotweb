@@ -1,7 +1,7 @@
 //! Regression tests for the security/correctness bugs found in the audit.
 //! Each test fails on the pre-fix code (panic, IDOR, or access-control bypass).
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

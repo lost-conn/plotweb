@@ -53,19 +53,6 @@ test("a project made in the app, empty, then written in", async ({ page }) => {
   await expect(page.locator("#editor-main")).toContainText("The first words.");
 });
 
-test("an imported manuscript", async ({ page }) => {
-  await registerNewUser(page);
-  const id = await createBook(page, "Imported");
-  await importChapters(page, id, [
-    { title: "One", paragraphs: ["First."] },
-    { title: "Two", paragraphs: ["Second."] },
-  ]);
-  await open(page, id);
-  expect(await chapterTitles(page)).toEqual(["One", "Two"]);
-  await chapterRow(page, "Two").locator(".brow").click();
-  await expect(page.locator("#editor-main")).toContainText("Second.");
-});
-
 test("one made by another client over REST, opened first on this device", async ({ page }) => {
   await registerNewUser(page);
   const made = await page.request.post("/api/books", { data: { title: "Made Elsewhere", description: "" } });

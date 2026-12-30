@@ -3,6 +3,7 @@ import {
   addChapter,
   createBook,
   openChapter,
+  reachedServer,
   registerNewUser,
   returnChrome,
   serverChapterId,
@@ -71,7 +72,7 @@ test("a hard break syncs, so the whole chapter survives a reload", async ({
 
   const page = await openDevice(browser, baseURL!);
   await registerNewUser(page);
-  await createBook(page, "Hard Break Novel");
+  const bookId = await createBook(page, "Hard Break Novel");
   await addChapter(page, "Chapter One");
   await openChapter(page, "Chapter One");
 
@@ -85,9 +86,9 @@ test("a hard break syncs, so the whole chapter survives a reload", async ({
   // sleeping past the 3s debounce. Sync is on, so it is plain "Saved" — not the
   // "Saved on this device" wording a cut-over book shows with sync off.
   await expect(saveIndicator(page)).toHaveText("Saved", { timeout: 20_000 });
-  // And give the sync round itself time to land before the reload takes the tab's
-  // in-memory copy away with it.
-  await page.waitForTimeout(8000);
+  // And the sync round itself has landed before the reload takes the tab's in-memory
+  // copy away with it.
+  await reachedServer(page, bookId, "Chapter One", second);
 
   await page.reload();
   await openChapter(page, "Chapter One");

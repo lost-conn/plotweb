@@ -3,7 +3,7 @@
 //! as empty, a device holding the text can put it back, and the bytes that could not be read
 //! are set aside before anything replaces them.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{paragraph_doc, salt_road, TestApp};

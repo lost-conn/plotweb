@@ -10,7 +10,7 @@
 //! - `DATA_DIR` is byte-identical before and after (git untouched — only the CRDT
 //!   store is written).
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

@@ -11,7 +11,7 @@
 //!   book-scoped sync endpoint, for every document type, when the book requires more than
 //!   the client speaks — and the default configuration refuses nothing.
 
-mod common;
+use crate::common;
 
 use automerge::sync::{State as SyncState, SyncDoc};
 use automerge::AutoCommit;

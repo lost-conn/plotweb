@@ -3,7 +3,7 @@
 //! still reads exactly as it did. The composition itself is tested in
 //! `plotweb-common` (`tree::pages`); these are about what reaches a reader.
 
-mod common;
+use crate::common;
 
 use std::io::Read;
 

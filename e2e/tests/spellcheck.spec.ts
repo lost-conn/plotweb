@@ -7,10 +7,12 @@ import {
   login,
   openChapter,
   openNote,
+  reachedServer,
   registerNewUser,
   returnChrome,
   serverNotes,
   typeInEditor,
+  unsentLabels,
 } from "./helpers";
 import { binderBook, menu, row, showSettings } from "./binder-helpers";
 import { secondManuscript } from "./legacy-device";
@@ -85,8 +87,8 @@ test("a misspelling is underlined, and 'Add to dictionary' clears it for good", 
     })
     .toContain("recieved");
 
-  // Past the autosave debounce so the prose itself is on the server too.
-  await page.waitForTimeout(4000);
+  // The prose itself is on the server too.
+  await reachedServer(page, bookId, "Chapter One", "adn waited");
 
   // A full reload: a new speller, a new local dictionary read, the same verdict.
   await page.goto(`/book/${bookId}`);
@@ -130,7 +132,7 @@ test("a suggestion replaces the word, and 'Ignore' only lasts the session", asyn
   expect(body.words).not.toContain("Vashkeep");
 
   // …and a reload underlines it again.
-  await page.waitForTimeout(4000);
+  await reachedServer(page, bookId, "Chapter One", "Vashkeep burned");
   await page.goto(`/book/${bookId}`);
   await openChapter(page, "Chapter One");
   await expect(squiggle(page, "Vashkeep")).toBeVisible({ timeout: FIRST_SQUIGGLE_TIMEOUT });
@@ -218,8 +220,9 @@ test("a manuscript is spellchecked until its switch is turned off, and the choic
   await expect(page.locator("#note-editor-main")).toContainText("beleived");
   await expect(inNote).toHaveCount(0);
 
-  // Past the autosave debounce and the project's push, then from nothing.
-  await page.waitForTimeout(4000);
+  // All of it sent, the switch with the project, then from nothing.
+  await reachedServer(page, bookId, "Ines", "beleived", "notes");
+  await expect.poll(() => unsentLabels(page), { timeout: 20_000 }).toEqual([]);
   await page.goto(`/project/${bookId}`);
   await openRow(page, "Harbour");
   await expect(squiggle(page, "recieved")).toBeVisible({ timeout: FIRST_SQUIGGLE_TIMEOUT });

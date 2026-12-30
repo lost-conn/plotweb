@@ -10,7 +10,7 @@
 //!   recovered nodes, read in tree order with only included nodes; checkpoints that
 //!   record and restore the tree, and refuse what a book cannot hold.
 
-mod common;
+use crate::common;
 
 use std::io::Read;
 

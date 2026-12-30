@@ -2,7 +2,7 @@
 //! (`note_index`). A device that stored the text but never delivered the index (a reload
 //! within its save's delay) must not leave the book without the note's edges.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

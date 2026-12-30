@@ -320,6 +320,63 @@ export async function serverChapterId(page: Page, bookId: string, title: string)
   return id;
 }
 
+/** The server's own text of the chapter or note called `title` ("" while it has none). */
+export async function serverText(
+  page: Page,
+  bookId: string,
+  title: string,
+  kind: "chapters" | "notes" = "chapters",
+): Promise<string> {
+  const listed = await (await page.request.get(`/api/books/${bookId}/${kind}`)).json();
+  const items = (kind === "notes" ? listed.notes : listed) as Array<{ title: string; content?: string }>;
+  return items.find((i) => i.title === title)?.content ?? "";
+}
+
+/**
+ * Wait until the server's own copy of a text says `words`: what was typed has left the
+ * device. For the author's own next step (a reload, another device), in place of a sleep
+ * long enough for sync to have run.
+ */
+export async function reachedServer(
+  page: Page,
+  bookId: string,
+  title: string,
+  words: string,
+  kind: "chapters" | "notes" = "chapters",
+) {
+  await expect
+    .poll(() => serverText(page, bookId, title, kind), {
+      message: `the server never had "${words}" in "${title}"`,
+      timeout: 30_000,
+    })
+    .toContain(words);
+}
+
+/** The chapters the server lists, in order. */
+export async function serverChapterTitles(page: Page, bookId: string): Promise<string[]> {
+  const listed = (await (await page.request.get(`/api/books/${bookId}/chapters`)).json()) as { title: string }[];
+  return listed.map((c) => c.title);
+}
+
+/**
+ * Record every change to a text this page pushes to the server. An exchange asks what is new
+ * with a POST to `…/sync/{doc}`, then sends what the server lacks to `…/update`, also when
+ * that is nothing: a yrs update of no blocks and no deletions, the two bytes `0 0`. Those
+ * write nothing, and are not listed.
+ */
+export function watchPushes(page: Page): string[] {
+  const pushes: string[] = [];
+  page.on("request", (r) => {
+    const path = new URL(r.url()).pathname;
+    if (r.method() !== "POST" || !/\/sync\/(chapter|note|node):[^/]+\/update$/.test(path)) return;
+    const sent = r.postDataBuffer();
+    // A body that cannot be read counts: better a false alarm than a write not seen.
+    if (sent?.length === 2 && sent[0] === 0 && sent[1] === 0) return;
+    pushes.push(`${path} (${sent?.length ?? "?"} bytes)`);
+  });
+  return pushes;
+}
+
 /** The documents this device's store still marks unsent. */
 export async function unsentLabels(page: Page): Promise<string[]> {
   return page.evaluate(async () => {

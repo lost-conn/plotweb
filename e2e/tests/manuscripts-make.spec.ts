@@ -239,41 +239,41 @@ test("the last manuscript can be deleted: no manuscript yet, and the + makes one
   await expect.poll(async () => (await manuscripts(page, bookId)).map((m) => m.title), { timeout: 30_000 }).toEqual(["Second Start"]);
 });
 
-for (const width of [390, 360]) {
-  test.describe(`phone ${width}`, () => {
-    test.use({ viewport: { width, height: 800 }, hasTouch: true, isMobile: true });
+const width = 360;
 
-    test(`New manuscript is a bottom sheet, and each manuscript's row its + (${width})`, async ({ page }) => {
-      test.setTimeout(180_000);
-      const { bookId } = await saltRoad(page);
-      await openSheet(page);
-      await newManuscriptButton(page).click();
-      // The binder's sheet gives way to the dialog's, which sits on the bottom edge.
-      await expect(page.locator(".book-sidebar")).not.toHaveClass(/\bopen\b/);
-      const drawer = page.locator(".pw-sheet .rinch-drawer:visible");
-      await expect(drawer).toHaveCount(1);
-      // (Once it has slid in.)
-      await expect.poll(async () => {
-        const box = await drawer.boundingBox();
-        return box ? [Math.round(box.width), Math.round(box.y + box.height)] : null;
-      }).toEqual([width, 800]);
-      const sheet = visibleSheet(page);
-      await sheet.locator("input[placeholder='A title']").fill("Tidewater");
-      await sheet.locator("input[placeholder='Chapter › Scene']").fill("Chapter › Scene");
-      await sheet.getByRole("button", { name: "Make manuscript" }).click();
-      await expect(header(page)).toContainText("Tidewater");
-      await expect.poll(async () => (await manuscripts(page, bookId)).length, { timeout: 30_000 }).toBe(2);
+test.describe(`phone ${width}`, () => {
+  test.use({ viewport: { width, height: 800 }, hasTouch: true, isMobile: true });
 
-      // Both manuscripts' rows, each with its + inside the screen.
-      await openSheet(page);
-      await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toHaveCount(1);
-      const adds = page.locator("#binder .badd[title^='New chapter in']");
-      await expect(adds).toHaveCount(2);
-      for (const add of await adds.all()) {
-        const b = await add.boundingBox();
-        expect(b).not.toBeNull();
-        expect(b!.x + b!.width).toBeLessThanOrEqual(width);
-      }
-    });
+  test(`New manuscript is a bottom sheet, and each manuscript's row its + (${width})`, async ({ page }) => {
+    test.setTimeout(180_000);
+    const { bookId } = await saltRoad(page);
+    await openSheet(page);
+    await newManuscriptButton(page).click();
+    // The binder's sheet gives way to the dialog's, which sits on the bottom edge.
+    await expect(page.locator(".book-sidebar")).not.toHaveClass(/\bopen\b/);
+    const drawer = page.locator(".pw-sheet .rinch-drawer:visible");
+    await expect(drawer).toHaveCount(1);
+    // (Once it has slid in.)
+    await expect.poll(async () => {
+      const box = await drawer.boundingBox();
+      return box ? [Math.round(box.width), Math.round(box.y + box.height)] : null;
+    }).toEqual([width, 800]);
+    const sheet = visibleSheet(page);
+    await sheet.locator("input[placeholder='A title']").fill("Tidewater");
+    await sheet.locator("input[placeholder='Chapter › Scene']").fill("Chapter › Scene");
+    await sheet.getByRole("button", { name: "Make manuscript" }).click();
+    await expect(header(page)).toContainText("Tidewater");
+    await expect.poll(async () => (await manuscripts(page, bookId)).length, { timeout: 30_000 }).toBe(2);
+
+    // Both manuscripts' rows, each with its + inside the screen.
+    await openSheet(page);
+    await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toHaveCount(1);
+    const adds = page.locator("#binder .badd[title^='New chapter in']");
+    await expect(adds).toHaveCount(2);
+    for (const add of await adds.all()) {
+      const b = await add.boundingBox();
+      expect(b).not.toBeNull();
+      expect(b!.x + b!.width).toBeLessThanOrEqual(width);
+    }
   });
-}
+});

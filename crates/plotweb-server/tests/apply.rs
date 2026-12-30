@@ -5,7 +5,7 @@
 //! but "the document a synced device holds is still a peer of ours afterwards". Get
 //! that wrong and cutover silently orphans every client on its first write.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

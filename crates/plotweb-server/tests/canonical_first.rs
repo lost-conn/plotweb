@@ -10,7 +10,7 @@
 //! the test checks git has **not** caught up (so the precondition is real), and then a
 //! REST write lands.
 
-mod common;
+use crate::common;
 
 use automerge::transaction::Transactable;
 use automerge::{AutoCommit, ObjId, ReadDoc, ROOT};

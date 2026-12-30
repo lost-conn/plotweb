@@ -4,7 +4,7 @@
 //! the canonical `book:` document, a restart and the read back — for a book cut over
 //! and for one that is not, because the two read from different stores.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

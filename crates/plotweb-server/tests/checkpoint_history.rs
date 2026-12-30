@@ -5,7 +5,7 @@
 //! from before they began listed below a divider. Preview, diff and restore read the
 //! checkpoints; a restore writes the old manuscript forward.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

@@ -6,18 +6,21 @@ import {
   createBook,
   deleteChapter,
   openChapter,
+  reachedServer,
   registerNewUser,
   serverChapterId,
+  serverChapterTitles,
   typeInEditor,
+  unsentLabels,
 } from "./helpers";
 
 /**
- * The four scenarios the cutover plan named and never ran.
+ * Scenarios the cutover plan named and never ran.
  *
  * Everything proven so far has been one device, online, doing one thing at a time.
- * These are the shapes a CRDT exists for and the ones nothing has exercised: two
- * devices editing at once, an edit made offline, a deletion racing an edit, and a
- * device whose document was seeded independently.
+ * These are the shapes a CRDT exists for: two devices editing at once, a deletion racing
+ * an edit, and a device whose document was seeded independently. (An edit made offline is
+ * `offline-work.spec.ts`.)
  */
 
 async function openDevice(
@@ -74,7 +77,7 @@ test("two devices editing the same chapter converge", async ({ browser, baseURL 
   await addChapter(a.page, "Chapter One");
   await openChapter(a.page, "Chapter One");
   await typeInEditor(a.page, "Shared opening. ");
-  await a.page.waitForTimeout(6000);
+  await reachedServer(a.page, bookId, "Chapter One", "Shared opening.");
 
   const b = await openDevice(browser, baseURL!);
   await signIn(b.page, username, password);
@@ -87,8 +90,8 @@ test("two devices editing the same chapter converge", async ({ browser, baseURL 
     typeInEditor(a.page, "Written on A. "),
     typeInEditor(b.page, "Written on B. "),
   ]);
-  await a.page.waitForTimeout(12_000);
-  await b.page.waitForTimeout(2000);
+  for (const words of ["Written on A.", "Written on B."]) await reachedServer(a.page, bookId, "Chapter One", words);
+  for (const { page } of [a, b]) await expect.poll(() => unsentLabels(page), { timeout: 20_000 }).toEqual([]);
 
   for (const [name, page] of [["A", a.page], ["B", b.page]] as const) {
     await page.reload();
@@ -97,34 +100,6 @@ test("two devices editing the same chapter converge", async ({ browser, baseURL 
     expect(await eventually(page, "Written on B."), `${name} lost B's edit`).toBe(true);
     expect(await bodyText(page), `${name} kept the shared opening`).toContain("Shared opening.");
   }
-});
-
-test("an edit made offline reaches the server on reconnect", async ({ browser, baseURL }) => {
-  // The promise the whole migration is for, never once tried against a real server.
-  test.setTimeout(180_000);
-
-  const a = await openDevice(browser, baseURL!);
-  await registerNewUser(a.page);
-  await createBook(a.page, "Offline Novel");
-  await addChapter(a.page, "Chapter One");
-  await openChapter(a.page, "Chapter One");
-  await typeInEditor(a.page, "Written while online. ");
-  await a.page.waitForTimeout(6000);
-
-  await a.context.setOffline(true);
-  await typeInEditor(a.page, "Written while offline. ");
-  await a.page.waitForTimeout(4000);
-  await a.context.setOffline(false);
-  // Sync backs off on failure, so give it room to come back round.
-  await a.page.waitForTimeout(20_000);
-
-  await a.page.reload();
-  await openChapter(a.page, "Chapter One");
-  expect(
-    await eventually(a.page, "Written while offline."),
-    "an edit made offline must survive coming back",
-  ).toBe(true);
-  expect(await bodyText(a.page)).toContain("Written while online.");
 });
 
 // Regression guard for the deletion that never reached the other device.
@@ -152,7 +127,7 @@ test("deleting a chapter on one device while the other edits it", async ({ brows
   await addChapter(a.page, "Survivor");
   await openChapter(a.page, "Survivor");
   await typeInEditor(a.page, "This chapter must live. ");
-  await a.page.waitForTimeout(6000);
+  await reachedServer(a.page, bookId, "Survivor", "This chapter must live.");
 
   const b = await openDevice(browser, baseURL!);
   await signIn(b.page, username, password);
@@ -164,7 +139,10 @@ test("deleting a chapter on one device while the other edits it", async ({ brows
   await a.page.goto(`/book/${bookId}`);
   await binderReady(a.page);
   await deleteChapter(a.page, "Doomed");
-  await a.page.waitForTimeout(20_000);
+  // Both have heard of it, B with its edit in hand (it asks every 20 s).
+  await expect.poll(() => serverChapterTitles(a.page, bookId), { timeout: 30_000 }).toEqual(["Survivor"]);
+  await expect(chapterRow(b.page, "Doomed")).toHaveCount(0, { timeout: 45_000 });
+  for (const { page } of [a, b]) await expect.poll(() => unsentLabels(page), { timeout: 20_000 }).toEqual([]);
 
   for (const [name, page] of [["A", a.page], ["B", b.page]] as const) {
     await page.goto(`/book/${bookId}`);
@@ -200,7 +178,7 @@ test("a device whose document was seeded independently replaces it, once", async
   await addChapter(a.page, "Chapter One");
   await openChapter(a.page, "Chapter One");
   await typeInEditor(a.page, "Canonical sentence. ");
-  await a.page.waitForTimeout(8000);
+  await reachedServer(a.page, bookId, "Chapter One", "Canonical sentence.");
 
   // A second device with sync switched off (`plotweb_sync=0`): it seeds its own local
   // document from REST. That is now a deliberate state rather than the default — see

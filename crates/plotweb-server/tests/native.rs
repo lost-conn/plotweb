@@ -9,7 +9,7 @@
 //!   nested scene, a cut chapter filed in the notes and an excluded chapter-local note.
 //! - The MCP agent rule is checked again inside the write lock.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{edit_project, paragraph_doc, write_body, TestApp, SCHEMA_2_CLIENT};

@@ -4,6 +4,7 @@ import {
   createBook,
   login,
   openChapter,
+  reachedServer,
   registerNewUser,
   serverChapterId,
   typeInEditor,
@@ -45,12 +46,11 @@ test("body sync: a chapter edit on one device reaches another", async ({ browser
   // Device A: account, book, chapter, prose.
   const deviceA = await openDevice(browser, baseURL!);
   const { username, password } = await registerNewUser(deviceA);
-  await createBook(deviceA, "Sync Novel");
+  const bookId = await createBook(deviceA, "Sync Novel");
   await addChapter(deviceA, "Chapter One");
   await openChapter(deviceA, "Chapter One");
   await typeInEditor(deviceA, "Written on device A.");
-  // Let the REST autosave settle and the body's first sync exchange run.
-  await deviceA.waitForTimeout(4000);
+  await reachedServer(deviceA, bookId, "Chapter One", "Written on device A.");
 
   // Device B: same account, same chapter, its own local store.
   const deviceB = await openDevice(browser, baseURL!);
@@ -63,8 +63,6 @@ test("body sync: a chapter edit on one device reaches another", async ({ browser
   // The decisive part: B edits, and A — sitting on the same chapter, untouched —
   // must converge on its own, with both edits present and neither duplicated.
   await typeInEditor(deviceB, " Added on device B.");
-  await deviceB.waitForTimeout(4000);
-
   await expect(deviceA.locator("#editor-main")).toContainText("Added on device B.", {
     timeout: 60_000,
   });
@@ -111,7 +109,7 @@ test("body sync: the sweep reaches chapters this device never opened", async ({ 
   // A writes into the chapter B has never seen, and syncs it.
   await openChapter(deviceA, "Buried Chapter");
   await typeInEditor(deviceA, "Buried prose from device A.");
-  await deviceA.waitForTimeout(4000);
+  await reachedServer(deviceA, bookId, "Buried Chapter", "Buried prose from device A.");
 
   // B's sweep runs on its own timer; give it a window, then look in its store.
   const localDocIds = async (page: Page): Promise<string[]> =>
